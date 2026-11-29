@@ -18,12 +18,16 @@ export class BillingExportService {
 		const header: Cell[][] = [];
 		const lines: Cell[][] = [];
 		const withLines = query.detail === 'lines';
+		// Columna Compañía: razón social y, si otra compañía del holding se llama igual, el país entre paréntesis (como en la lista).
+		const companyLabel = await this.read.companyLabels(holdingId);
 
 		await this.read.exportBatches(
 			holdingId,
 			query,
 			async (rows) => {
-				for (const row of rows) header.push(invoiceCells(row, row.related_invoice_number));
+				for (const row of rows) {
+					header.push(invoiceCells({ ...row, company_name: companyLabel(row.company_id, row.company_name) }, row.related_invoice_number));
+				}
 				if (!withLines) return;
 				const byInvoice = new Map(rows.map((row) => [row.id, row]));
 
