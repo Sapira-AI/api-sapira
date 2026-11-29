@@ -574,6 +574,122 @@ describe('invoice-edit (spec facturas §3.4, lógica pura)', () => {
 
 			expect(deviation).toMatchObject({ has_deviation: false, total_diff: 0 });
 		});
+
+		describe('por producto: el ajuste se concilia junto a su ítem base (línea única, Aragón CTR-2026-108, 29-11)', () => {
+			const ADJ = 'item-ajuste';
+			/** Ítem base 6 × 1,056 anual = 76,03 y su reajuste de precio a 1,21 = 11,09: la factura lleva una sola línea 6 × 14,52 = 87,12. */
+			const merged = (roots: boolean): DeviationPlan => ({
+				expected: new Map([
+					[`${ITEM}|2026-12-01`, 76.03],
+					[`${ADJ}|2026-12-01`, 11.09],
+				]),
+				known_items: new Set([ITEM, ADJ]),
+				others: new Map(),
+				product_names: new Map([
+					[ITEM, 'Plataforma'],
+					[ADJ, 'Plataforma'],
+				]),
+				...(roots
+					? {
+							roots: new Map([
+								[ITEM, ITEM],
+								[ADJ, ITEM],
+							]),
+						}
+					: {}),
+			});
+			const single = stateOf(line({ subtotal: 87.12, billing_period_start: '2026-12-01', billing_period_end: '2027-11-30' }));
+
+			it('la línea única del producto calza con ítem base + ajuste: sin desvío', () => {
+				expect(reconcileDeviation(merged(true), [single], [single])).toMatchObject({ has_deviation: false, total_diff: 0, inherited: false });
+			});
+
+			it('sin el mapa de productos compara ítem por ítem, como antes (marcaba +11,09)', () => {
+				expect(reconcileDeviation(merged(false), [single], [single])).toMatchObject({
+					has_deviation: true,
+					total_diff: 11.09,
+					by_item: [{ contract_item_id: ITEM, expected: 76.03, actual: 87.12, diff: 11.09 }],
+				});
+			});
+
+			it('con líneas separadas (ítem base y ajuste cada uno con la suya) tampoco hay desvío, y se informa una fila por producto', () => {
+				const base = stateOf(line({ subtotal: 76.03, billing_period_start: '2026-12-01' }));
+				const own = stateOf(line({ id: 'line-2', contract_item_id: ADJ, subtotal: 11.09, billing_period_start: '2026-12-01' }));
+
+				expect(reconcileDeviation(merged(true), [base, own], [base, own])).toMatchObject({ has_deviation: false });
+				// Si la línea del ajuste se edita, el desvío se informa en esa línea (ítem por ítem dice lo mismo y es más preciso).
+				const edited = stateOf(line({ id: 'line-2', contract_item_id: ADJ, subtotal: 10, billing_period_start: '2026-12-01' }));
+
+				expect(reconcileDeviation(merged(true), [base, own], [base, edited])).toMatchObject({
+					has_deviation: true,
+					changed: true,
+					inherited: false,
+					by_item: [{ contract_item_id: ADJ, expected: 11.09, actual: 10, diff: -1.09 }],
+				});
+			});
+
+			it('si no calza de ninguna de las dos formas, informa la que deja la diferencia más chica (por producto: +0,05, no +11,04)', () => {
+				// Aragón antes de corregir el valor guardado del ajuste: el plan del ajuste decía 11,04 y la factura subió 11,09.
+				const plan = {
+					...merged(true),
+					expected: new Map([
+						[`${ITEM}|2026-12-01`, 76.03],
+						[`${ADJ}|2026-12-01`, 11.04],
+					]),
+				};
+
+				expect(reconcileDeviation(plan, [single], [single])).toMatchObject({
+					has_deviation: true,
+					total_diff: 0.05,
+					inherited: true,
+					changed: false,
+					by_item: [{ contract_item_id: ITEM, product_name: 'Plataforma', expected: 87.07, actual: 87.12, diff: 0.05 }],
+				});
+			});
+
+			it('la mirada por producto solo quita avisos: si ítem por ítem calza, no informa nada (espejos de baja antiguos sin línea)', () => {
+				// Soporte S06975: el ítem base está dado de baja, sus unidades se facturan en la línea de un ajuste y queda un espejo negativo
+				// que el plan nunca factura. Ítem por ítem la factura calza; sumado por producto no.
+				const plan = {
+					...merged(true),
+					expected: new Map([
+						[`${ADJ}|2026-12-01`, 14960],
+						['espejo|2026-12-01', -29920],
+					]),
+				};
+
+				plan.roots!.set('espejo', ITEM);
+				const own = stateOf(line({ contract_item_id: ADJ, subtotal: 14960, billing_period_start: '2026-12-01' }));
+
+				expect(reconcileDeviation(plan, [own], [own])).toMatchObject({ has_deviation: false, inherited: false });
+			});
+
+			it('quitar la línea del producto cuenta como cambio, aunque no quede fila que listar', () => {
+				expect(reconcileDeviation(merged(true), [single], [])).toMatchObject({ has_deviation: false, changed: true, inherited: false });
+			});
+
+			it('lo que ya lleva otra factura por el ajuste se descuenta del producto', () => {
+				const plan = { ...merged(true), others: new Map([[`${ADJ}|2026-12-01`, 11.09]]) };
+				const base = stateOf(line({ subtotal: 76.03, billing_period_start: '2026-12-01' }));
+
+				expect(reconcileDeviation(plan, [base], [base])).toMatchObject({ has_deviation: false });
+			});
+
+			it('un centavo de redondeo entre el plan (un redondeo por ítem) y la línea única (un solo redondeo) no es desvío; dos sí', () => {
+				const cent = stateOf(line({ subtotal: 87.13, billing_period_start: '2026-12-01' }));
+				const two = stateOf(line({ subtotal: 87.14, billing_period_start: '2026-12-01' }));
+
+				expect(reconcileDeviation(merged(true), [cent], [cent])).toMatchObject({ has_deviation: false, inherited: false });
+				expect(reconcileDeviation(merged(true), [two], [two])).toMatchObject({ has_deviation: true, total_diff: 0.02 });
+			});
+
+			it('un producto con un solo ítem conserva la tolerancia de siempre (un centavo ya es desvío)', () => {
+				const alone: DeviationPlan = { ...merged(true), expected: new Map([[`${ITEM}|2026-12-01`, 76.03]]) };
+				const cent = stateOf(line({ subtotal: 76.04, billing_period_start: '2026-12-01' }));
+
+				expect(reconcileDeviation(alone, [cent], [cent])).toMatchObject({ has_deviation: true, total_diff: 0.01 });
+			});
+		});
 	});
 
 	describe('línea que compensa un cobro en exceso de períodos ya emitidos (16-11)', () => {
