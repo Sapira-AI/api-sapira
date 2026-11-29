@@ -51,7 +51,7 @@ import { type CatalogPrice, catalogPriceErrors } from './catalog-prices';
 import { priceStandardLine, UNIFIED_INVOICE_TYPE } from './consumption';
 import { creditNotePendingEmission, ISSUED_STATUSES, PENDING_STATUS } from './contract-360';
 import { cleanPaymentTerms, ContractDraftsService, isWholeContractRate, METERED_ADVANCE_MESSAGE } from './contract-drafts.service';
-import { buildItemGroups, type ContractItem, deriveItemStatus, type ItemGroup, type PendingInvoiceLine } from './contract-items';
+import { type AdjustmentKind, buildItemGroups, type ContractItem, deriveItemStatus, type ItemGroup, type PendingInvoiceLine } from './contract-items';
 import { type ContractDerivedStatus, deriveContractStatus, isItemPausedOn, type StatusPause } from './contract-status';
 import {
 	CHANGE_TYPES,
@@ -493,7 +493,10 @@ export interface ChangeInvoiceDetailLine {
 	account: string | null;
 	description: string | null;
 	quantity: number;
+	/** Unitario de la línea **antes del descuento**: `quantity × unit_price × (1 − discount_pct / 100) = subtotal`. */
 	unit_price: number;
+	/** Descuento % de la línea (0 sin descuento): sin él, cantidad × unitario no da el subtotal (23-11). */
+	discount_pct: number;
 	subtotal: number;
 	currency: string | null;
 	/** Tasa moneda de la línea → factura (multimoneda; null = spot o sin conversión). */
@@ -503,7 +506,7 @@ export interface ChangeInvoiceDetailLine {
 	billing_period_end: string | null;
 	/** `same` = no cambia; `changed` = cambia (con `before`); `added` = línea nueva; `removed` = se quita. */
 	status: 'same' | 'changed' | 'added' | 'removed';
-	before: { quantity: number; unit_price: number; subtotal: number } | null;
+	before: { quantity: number; unit_price: number; discount_pct: number; subtotal: number } | null;
 	/**
 	 * Línea de un tramo parcial (02-11, Carelis): días del tramo, días del ciclo completo y el unitario mensual del que sale el unitario de
 	 * la línea (`unit_price = monthly_unit_price / cycle_days × days`), para que la vista previa muestre la cuenta. Solo en líneas que cambian
@@ -691,6 +694,14 @@ export interface NewItemRow {
 	price_name?: string | null;
 	/** Ciclo propio (§9.3.9): día de ciclo del ítem; null/ausente = ciclo del contrato. */
 	billing_anchor_day?: number | null;
+	/**
+	 * Solo en ajustes (29-11, EOX S02655): qué cambió (`quantity`, `price` o `price_and_quantity`). Lo escribe todo camino que crea un
+	 * UPSELL / DOWNSELL / CHURN con ítem relacionado; la agrupación (`buildItemGroups`) lo usa en vez de adivinar por la cantidad.
+	 */
+	adjustment_kind?: AdjustmentKind | null;
+	/** Precio unitario mensual de lista y descuento % con que queda el producto: solo en ajustes que tocan el precio. */
+	resulting_unit_price?: number | null;
+	resulting_discount_pct?: number | null;
 	/**
 	 * `price_model_change` solo de modo de cobro (Stanhome 10-11): el RENEWAL apunta a la misma fila de `prices` del ítem (`price_id`) y
 	 * `price_spec` queda solo para que el motor tarife las Por Emitir; no se crea una versión nueva.
@@ -1318,6 +1329,9 @@ const asItemRow = (item: NewItemRow): ChangeItemRow => {
 		currency: item.currency,
 		price_id: item.price_id,
 		billing_anchor_day: item.billing_anchor_day ?? null,
+		adjustment_kind: item.adjustment_kind ?? null,
+		resulting_unit_price: item.resulting_unit_price ?? null,
+		resulting_discount_pct: item.resulting_discount_pct ?? null,
 		raw: {},
 	};
 };
@@ -2079,7 +2093,12 @@ class Planner {
 		const contractCurrency = before.contract_currency;
 		const lines: ChangeInvoiceDetailLine[] = before.lines.map((line) => {
 			const item = this.itemOf(line.contract_item_id);
-			const was = { quantity: num(line.quantity), unit_price: num(line.unit_price), subtotal: num(line.subtotal) };
+			const was = {
+				quantity: num(line.quantity),
+				unit_price: num(line.unit_price),
+				discount_pct: num(line.discount_pct),
+				subtotal: num(line.subtotal),
+			};
 			const base = {
 				key: line.id,
 				product_name: item?.product_name ?? null,
@@ -2096,8 +2115,17 @@ class Planner {
 			const values = updates.get(line.id);
 
 			if (!values) return { ...base, ...was, status: 'same' as const, before: null, proration: null };
-			const now = { quantity: num(values.quantity), unit_price: num(values.unit_price), subtotal: num(values.subtotal) };
-			const changed = now.quantity !== was.quantity || now.unit_price !== was.unit_price || now.subtotal !== was.subtotal;
+			const now = {
+				quantity: num(values.quantity),
+				unit_price: num(values.unit_price),
+				discount_pct: num(values.discount_pct ?? line.discount_pct),
+				subtotal: num(values.subtotal),
+			};
+			const changed =
+				now.quantity !== was.quantity ||
+				now.unit_price !== was.unit_price ||
+				now.discount_pct !== was.discount_pct ||
+				now.subtotal !== was.subtotal;
 
 			return {
 				...base,
@@ -2125,6 +2153,7 @@ class Planner {
 				description: line.description,
 				quantity: line.quantity,
 				unit_price: line.unit_price,
+				discount_pct: num(line.discount_pct),
 				subtotal: line.subtotal,
 				currency: line.currency ?? contractCurrency,
 				fx: line.fx ?? null,
@@ -2194,6 +2223,7 @@ class Planner {
 				description: line.description,
 				quantity: num(line.quantity),
 				unit_price: round6(num(line.unit_price) * ratio),
+				discount_pct: num(line.discount_pct),
 				subtotal,
 				currency: line.currency ?? original.contract_currency,
 				fx: line.fx ?? null,
@@ -2986,6 +3016,62 @@ export function unifiedDelta(input: DeltaInput): DeltaResult | null {
 	};
 }
 
+/**
+ * Marca de un ajuste (EOX S02655, 29-11; `docs/cambios/tipo-de-ajuste-29-11.md`): `quantity` si cambian las unidades y el precio por unidad
+ * (neto, con su descuento) sigue igual; `price` si la cantidad no cambia; `price_and_quantity` si cambian las dos. Se decide donde se crea
+ * el ajuste, con los mismos valores que deciden el subtipo del evento, y se guarda en el ítem: nadie tiene que adivinarlo después.
+ */
+export function adjustmentKindOf(quantityDelta: number, netBefore: number, netAfter: number): AdjustmentKind {
+	if (quantityDelta === 0) return 'price';
+
+	return Math.abs(netAfter - netBefore) > 1e-6 ? 'price_and_quantity' : 'quantity';
+}
+
+/** Campos de la marca en la fila del ajuste: el tipo y, si tocó el precio, el unitario de lista y el descuento % con que queda el producto. */
+export function adjustmentMark(
+	kind: AdjustmentKind,
+	unitPrice: number,
+	discountPct: number
+): Pick<NewItemRow, 'adjustment_kind' | 'resulting_unit_price' | 'resulting_discount_pct'> {
+	const priced = kind !== 'quantity';
+
+	return {
+		adjustment_kind: kind,
+		resulting_unit_price: priced ? round6(unitPrice) : null,
+		resulting_discount_pct: priced ? Math.min(100, Math.max(0, round6(discountPct))) : null,
+	};
+}
+
+/**
+ * Precio neto por unidad vigente de un producto a una fecha: el que dejó el último ajuste que tocó el precio (`resulting_unit_price` y
+ * `resulting_discount_pct`, explícitos desde el 29-11) o, si ninguno lo tocó, el del ítem (su unitario con su descuento %).
+ */
+export function currentNetUnit(
+	items: Array<
+		Pick<ChangeItemRow, 'id' | 'start_date' | 'end_date' | 'churn_date' | 'booking_date' | 'resulting_unit_price' | 'resulting_discount_pct'>
+	>,
+	item: Pick<ChangeItemRow, 'unit_price' | 'annual_unit_price' | 'discount_type' | 'discount_value'>,
+	groupIds: Set<string>,
+	asOf: string
+): number {
+	const latest = items
+		.filter(
+			(row) =>
+				groupIds.has(row.id) &&
+				row.resulting_unit_price !== null &&
+				row.resulting_unit_price !== undefined &&
+				!row.churn_date &&
+				(row.start_date ?? '') <= asOf &&
+				(!row.end_date || row.end_date >= asOf)
+		)
+		.sort((a, b) => `${b.start_date ?? ''}|${b.booking_date ?? ''}`.localeCompare(`${a.start_date ?? ''}|${a.booking_date ?? ''}`))[0];
+
+	if (latest) return num(latest.resulting_unit_price) * (1 - num(latest.resulting_discount_pct) / 100);
+	const pct = item.discount_type === 'Porcentaje' ? num(item.discount_value) : 0;
+
+	return num(item.unit_price ?? num(item.annual_unit_price) / 12) * (1 - pct / 100);
+}
+
 // ------------------------------------------------------------------ cobro en exceso de períodos emitidos (compensación)
 
 /** Cobro en exceso de un producto en períodos ya emitidos y dónde se compensa (`change.issued_overcharge = compensate_next`). */
@@ -3324,6 +3410,8 @@ function planItemRemove(p: Planner, itemIds: string[], label: 'item_remove' | 'c
 			const unit = round6(-monthly / quantity);
 
 			p.insertItem({
+				// Espejo de una baja: son las unidades del ítem que se quita (nunca un ajuste de precio).
+				...adjustmentMark('quantity', 0, 0),
 				key: p.newKey(),
 				product_id: item.product_id,
 				product_name: item.product_name ?? 'Producto',
@@ -4099,6 +4187,12 @@ export function planRenewal(ctx: ChangeContext, req: ContractChangeRequestDto, o
 			adjustmentKey = p.newKey();
 			p.insertItem({
 				...renewalRow,
+				// El RENEWAL nace al valor vigente (`unit`, `pct`): contra ese neto se decide si el ajuste es de cantidad, de precio o de ambos.
+				...adjustmentMark(
+					adjustmentKindOf(delta.quantity_delta, unit * (1 - pct / 100), target.unit * (1 - pctNew / 100)),
+					target.unit,
+					pctNew
+				),
 				key: adjustmentKey,
 				categoria: delta.categoria,
 				quantity: delta.quantity,
@@ -4527,6 +4621,8 @@ export function planItemAdd(ctx: ChangeContext, req: ContractChangeRequestDto): 
 			end_date: end,
 			term_months: term,
 			related_item_id: related?.id ?? null,
+			// Producto que el contrato ya tiene, agregado como ajuste del existente: son unidades (con su propio precio), nunca un ajuste de precio.
+			...(related && categoria === 'UPSELL' ? adjustmentMark('quantity', 0, 0) : {}),
 			renews_item_id: null,
 			booking_date: p.effective,
 			auto_renew: false,
@@ -4875,6 +4971,11 @@ function planReterm(
 	if (delta)
 		p.insertItem({
 			...renewalRow,
+			...adjustmentMark(
+				adjustmentKindOf(delta.quantity_delta, unit * (1 - pct / 100), (unitNew || unit) * (1 - pctNew / 100)),
+				unitNew || unit,
+				pctNew
+			),
 			key: p.newKey(),
 			categoria: delta.categoria,
 			quantity: delta.quantity,
@@ -5098,6 +5199,85 @@ function recordedConsumption(ctx: ChangeContext, itemId: string, from: string): 
 	return [...byPeriod.values()];
 }
 
+/**
+ * Regla del pedido de `item_change` (23-11, CTR-2026-223): `unit_price` es el unitario **de lista, antes del descuento**, y `discount_value`
+ * el % que queda. Si el ítem tiene descuento % y el pedido trae un unitario sin `discount_value`, no se puede saber si ese unitario ya trae
+ * el descuento (un cliente envió el neto y la API volvió a descontarlo: un upsell +1 quedó como DOWNSELL): se exige explícito, nunca se
+ * adivina. Sin unitario en el pedido (solo plazo o frecuencia) o sin descuento % en el ítem no hay ambigüedad.
+ */
+function assertExplicitDiscount(p: Planner, item: ChangeItemRow, ref: Record<string, unknown>, field: string): boolean {
+	const pct = item.discount_type === 'Porcentaje' ? num(item.discount_value) : 0;
+	const hasUnit = ref.unit_price !== undefined && ref.unit_price !== null;
+	const hasDiscount = ref.discount_value !== undefined && ref.discount_value !== null;
+
+	if (pct <= 0 || !hasUnit || hasDiscount) return true;
+	p.error(
+		`${field}.discount_value`,
+		`"${item.product_name}" tiene ${pct} % de descuento: indica el descuento del cambio. El unitario va antes del descuento; para mantenerlo, indica ${pct} %`,
+		'discount_value_required'
+	);
+
+	return false;
+}
+
+/**
+ * Upsell de cantidad al mismo unitario (Domi 23-11): qué Por Emitir del producto se actualizan en su línea (44 → 45) y qué tramo previo
+ * queda fuera. `head_end` = último día que NO cabe en una línea reescribible: el fin de lo ya emitido o el fin del período en que cae la
+ * fecha efectiva (null si el cambio parte en un inicio de período sin facturar). Devuelve null (y el cambio va con su línea propia, como
+ * antes) si alguna factura con líneas del producto desde ahí no se puede reescribir sin perder cobro: no es una Por Emitir editable, está
+ * facturada por OC, no tiene la línea del ítem, esa línea está editada a mano o tiene consumo, o las líneas no llegan al fin del ítem.
+ */
+function quantityUpsellMerge(
+	ctx: ChangeContext,
+	item: ChangeItemRow,
+	groupIds: Set<string>,
+	start: string,
+	frontier: string | undefined,
+	anchor: number
+): { head_end: string | null; rows: Array<{ invoice: ChangeInvoiceRow; base: ChangeInvoiceLineRow; others: ChangeInvoiceLineRow[] }> } | null {
+	const next = nextPeriodStart(engineShape(item), anchor, start) ?? start;
+	const headEnd =
+		[next !== start ? addDays(next, -1) : null, frontier && start <= frontier ? frontier : null]
+			.filter((day): day is string => Boolean(day))
+			.sort()
+			.at(-1) ?? null;
+	const from = headEnd ? addDays(headEnd, 1) : start;
+	const scoped = (line: ChangeInvoiceLineRow) =>
+		Boolean(line.contract_item_id && groupIds.has(line.contract_item_id) && (line.billing_period_start ?? '') >= from);
+	const holders = ctx.invoices.filter(
+		(invoice) =>
+			invoice.status !== 'Cancelada' && !invoice.voided && !/^(NC|ND)$/i.test(invoice.document_type ?? '') && invoice.lines.some(scoped)
+	);
+	const rows: Array<{ invoice: ChangeInvoiceRow; base: ChangeInvoiceLineRow; others: ChangeInvoiceLineRow[] }> = [];
+
+	for (const invoice of holders) {
+		const lines = invoice.lines.filter(scoped);
+		const bases = lines.filter((line) => line.contract_item_id === item.id);
+		const [base] = bases;
+
+		if (!isEditablePending(invoice) || isPartialBilled(invoice) || bases.length !== 1) return null;
+		if (!base.billing_period_start || !base.billing_period_end) return null;
+		if (lines.some((line) => line.quantity_source === 'manual' || isConsumptionLine(line))) return null;
+		rows.push({ invoice, base, others: lines.filter((line) => line !== base) });
+	}
+	const covered = rows
+		.map((row) => row.base.billing_period_end!)
+		.sort()
+		.at(-1);
+
+	return rows.length && item.end_date && covered! >= item.end_date ? { head_end: headEnd, rows } : null;
+}
+
+/** +1 si la cotización de origen es de upsell, −1 si es de downsell (traen la diferencia); null en el resto (renegociación, sin tipo). */
+export function quoteDirection(quoteType: string | null | undefined): 1 | -1 | null {
+	const compact = (quoteType ?? '').toLowerCase().replace(/[\s_-]+/g, '');
+
+	if (compact.includes('down')) return -1;
+	if (compact.includes('upsel')) return 1;
+
+	return null;
+}
+
 export function planItemChange(ctx: ChangeContext, req: ContractChangeRequestDto, options: PlanOptions = {}): ChangePlan {
 	const p = new Planner(ctx, req, 'item_change', options);
 	const refs = [...((req.change.items ?? []) as Array<Record<string, unknown>>)];
@@ -5160,6 +5340,13 @@ export function planItemChange(ctx: ChangeContext, req: ContractChangeRequestDto
 			p.error(`${field}.item_id`, `"${item.product_name}" no está vigente a la fecha efectiva (${effective})`);
 			continue;
 		}
+		// MF-b / Huecos #4b: ítem con modelo de precio (tramos, paquete, asiento, medido): el precio lo fija el motor para la cantidad nueva
+		// (mensual equivalente), no el unitario del pedido; las Por Emitir se re-tarifan con sus filas (single / per_tier) y su desglose.
+		const spec = priceSpecFromRow(item.raw);
+		const pricedSpec = spec && !isStandardFixed(spec) ? spec : null;
+
+		// Con modelo de precio el unitario del pedido no se usa (lo fija el motor): no hay nada que desambiguar.
+		if (!pricedSpec && !assertExplicitDiscount(p, item, ref, field)) continue;
 		// §9.3.7: frecuencia o plazo nuevos → corte al próximo período + RENEWAL (+ ajuste si cambia el precio).
 		const frequencyChanged =
 			ref.billing_frequency !== undefined && ref.billing_frequency !== null && ref.billing_frequency !== (item.billing_frequency ?? 'Mensual');
@@ -5184,10 +5371,6 @@ export function planItemChange(ctx: ChangeContext, req: ContractChangeRequestDto
 				: item.discount_type === 'Porcentaje'
 					? num(item.discount_value)
 					: 0;
-		// MF-b / Huecos #4b: ítem con modelo de precio (tramos, paquete, asiento, medido): el precio lo fija el motor para la cantidad nueva
-		// (mensual equivalente), no el unitario del pedido; las Por Emitir se re-tarifan con sus filas (single / per_tier) y su desglose.
-		const spec = priceSpecFromRow(item.raw);
-		const pricedSpec = spec && !isStandardFixed(spec) ? spec : null;
 
 		if (pricedSpec) {
 			const quantityNew = num(ref.quantity);
@@ -5228,6 +5411,21 @@ export function planItemChange(ctx: ChangeContext, req: ContractChangeRequestDto
 		if (delta.monthly_new <= 0) {
 			p.error(`${field}.quantity`, 'El mensual nuevo debe ser mayor que 0; para quitar el producto usa item_remove');
 			continue;
+		}
+		// Desde una cotización de upsell o downsell (traen la diferencia) el cambio no puede salir en la dirección contraria (23-11: un upsell
+		// +1 quedó registrado como DOWNSELL porque el pedido no decía lo mismo que la pantalla). Se bloquea: nada se registra al revés.
+		const direction = req.origin?.type === 'quote' ? quoteDirection(ctx.quote?.quote_type) : null;
+
+		if (direction !== null && (direction > 0 ? delta.categoria === 'DOWNSELL' : delta.categoria === 'UPSELL')) {
+			const mensual = `${money(group.mrr)} → ${money(delta.monthly_new)}`;
+
+			p.block(
+				'quote_direction_mismatch',
+				direction > 0
+					? `La cotización es de upsell, pero "${item.product_name}" quedaría con una rebaja (mensual ${mensual})`
+					: `La cotización es de downsell, pero "${item.product_name}" quedaría con un aumento (mensual ${mensual})`,
+				'Revisa la cantidad, el unitario (antes del descuento) y el descuento del producto: el mensual nuevo debe ir en la dirección de la cotización'
+			);
 		}
 		// Upsell parte el día efectivo y prorratea el primer tramo. Downsell (Domi 28-10, S06879): si la factura que cubre la fecha efectiva
 		// todavía es una Por Emitir editable, también parte el día efectivo y esa factura se prorratea por días (tramo actual hasta efectiva−1
@@ -5339,8 +5537,10 @@ export function planItemChange(ctx: ChangeContext, req: ContractChangeRequestDto
 		// El mensual del ajuste sale de `unit × qty` (= ΔMRR) en UPSELL y DOWNSELL (`pricingFields`, 28-10), así que el valor es el real por
 		// días: Σ facturas = TV también cuando la rebaja parte a mitad de período. En inicio de período da ΔMRR × término, como siempre.
 		const coveredMonths = monthsBetween(start, item.end_date, itemAnchor);
-		const unitCurrent = num(item.unit_price ?? num(item.annual_unit_price) / 12);
-		const bothAxes = delta.quantity_delta !== 0 && Math.abs(unitNew - unitCurrent) > 1e-6;
+		// Neto contra neto (23-11): 968 con 10 % y 871,20 sin descuento son el mismo unitario; solo es renegociación si cambia lo que se cobra por
+		// unidad. El neto vigente es el del último ajuste que tocó el precio (29-11), no siempre el del ítem original.
+		const kind = adjustmentKindOf(delta.quantity_delta, currentNetUnit(ctx.items, item, groupIds, start), unitNew * (1 - pct / 100));
+		const bothAxes = kind === 'price_and_quantity';
 		const duplicate = ctx.items.find((row) => row.related_item_id === item.id && row.categoria === delta.categoria && row.start_date === start);
 
 		if (duplicate)
@@ -5352,6 +5552,7 @@ export function planItemChange(ctx: ChangeContext, req: ContractChangeRequestDto
 		subtypes.add(bothAxes ? 'RENEGOTIATION' : delta.quantity_delta !== 0 ? 'quantity' : 'price');
 		mrrDelta += p.toContract(delta.mrr_delta, item.currency, item.start_date ?? start);
 		const newItem: NewItemRow = {
+			...adjustmentMark(kind, unitNew, pct),
 			key: p.newKey(),
 			product_id: item.product_id,
 			product_name: item.product_name ?? 'Producto',
@@ -5599,7 +5800,54 @@ export function planItemChange(ctx: ChangeContext, req: ContractChangeRequestDto
 					);
 				}
 			}
-		} else newItems.push(newItem);
+		} else {
+			// Upsell de cantidad al mismo unitario (Domi 23-11, CTR-2026-223): las Por Emitir del producto se **actualizan** (44 → 45 en su
+			// misma línea, con su unitario y su descuento); no entra una línea aparte por la diferencia. Solo los días que no caben en una
+			// línea que se pueda reescribir (el resto de un período ya emitido o ya empezado) van como línea propia prorrateada, como siempre.
+			const candidate = delta.quantity_delta !== 0 && !bothAxes ? quantityUpsellMerge(ctx, item, groupIds, start, frontier, itemAnchor) : null;
+			// Multimoneda con tramo previo: la línea propia del tramo se suma a una Por Emitir que valoriza por línea; va como antes.
+			const merge = candidate && !(candidate.head_end && p.multicurrency) ? candidate : null;
+
+			if (!merge) newItems.push(newItem);
+			else {
+				if (merge.head_end) {
+					const headMonths = monthsBetween(start, merge.head_end, itemAnchor);
+
+					// Tramo previo a las líneas actualizadas: solo él se genera como línea propia (próximo ciclo o "Cobrar ahora").
+					newItems.push({
+						...newItem,
+						end_date: merge.head_end,
+						term_months: monthsCeil(start, merge.head_end),
+						price: round2(delta.mrr_delta * headMonths),
+						final_price: round2(delta.mrr_delta * headMonths),
+					});
+				}
+				for (const { invoice, base, others } of merge.rows) {
+					for (const line of others) p.deleteLine(invoice, line);
+					const months = monthsBetween(base.billing_period_start!, base.billing_period_end!, itemAnchor);
+					const subtotal = round2(delta.monthly_new * months);
+					const tax = round2((subtotal * invoice.tax_rate) / 100);
+					const before = base.subtotal;
+
+					p.updateLine(
+						invoice,
+						base,
+						{
+							quantity: num(ref.quantity),
+							unit_price: round6(unitNew * months),
+							discount_pct: round6(pct),
+							subtotal,
+							tax_amount: tax,
+							total: round2(subtotal + tax),
+						},
+						'cantidad actualizada en la línea del producto'
+					);
+					// `updateLine` no mueve el neto de la PE (lo recalcula el cierre de encabezados); la línea del tramo previo que se le suma
+					// después sí parte de él.
+					if (!p.multicurrency) invoice.subtotal = round2(invoice.subtotal - before + subtotal);
+				}
+			}
+		}
 		if (retroactive)
 			retroactiveDownsells.push({
 				item,
@@ -6885,6 +7133,8 @@ export function planReactivate(ctx: ChangeContext, req: ContractChangeRequestDto
 				end_date: end,
 				term_months: term,
 				related_item_id: item.id,
+				// Reactivación que el cliente clasifica como UPSELL: son las unidades que vuelven (la agrupación las cuenta), no un ajuste de precio.
+				...(clientCategory === 'UPSELL' ? adjustmentMark('quantity', 0, 0) : {}),
 				renews_item_id: null,
 				booking_date: p.effective,
 				auto_renew: item.auto_renew,

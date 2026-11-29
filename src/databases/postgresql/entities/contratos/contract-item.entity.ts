@@ -30,6 +30,15 @@ import { QuoteItem } from '@/databases/postgresql/entities/cotizaciones-catalogo
 @Check('contract_items_discount_type_check', "discount_type = ANY (ARRAY['Monto fijo'::text, 'Porcentaje'::text])")
 // Bloque Modificaciones B2 (migración 1790710000000-ContractModificationsBlock2, spec modificaciones §9.3.9): ciclo propio del ítem.
 @Check('contract_items_billing_anchor_day_check', '"billing_anchor_day" IS NULL OR ("billing_anchor_day" >= 1 AND "billing_anchor_day" <= 31)')
+// Tipo explícito del ajuste (migración 1792530000000-ContractItemAdjustmentKind, `docs/cambios/tipo-de-ajuste-29-11.md`).
+@Check(
+	'contract_items_adjustment_kind_check',
+	"(adjustment_kind IS NULL) OR (adjustment_kind = ANY (ARRAY['quantity'::text, 'price'::text, 'price_and_quantity'::text]))"
+)
+@Check(
+	'contract_items_resulting_discount_pct_check',
+	'"resulting_discount_pct" IS NULL OR ("resulting_discount_pct" >= 0 AND "resulting_discount_pct" <= 100)'
+)
 @Index('idx_contract_items_auto_renew_end_date', ['auto_renew', 'end_date'], { where: 'auto_renew = true' })
 @Index('idx_contract_items_categoria', ['categoria'])
 @Index('idx_contract_items_churn_date', ['churn_date'], { where: 'churn_date IS NOT NULL' })
@@ -275,6 +284,40 @@ export class ContractItem {
 		nullable: true,
 	})
 	billing_anchor_day?: number | null;
+
+	/**
+	 * Qué cambió el ajuste (migración `1792530000000-ContractItemAdjustmentKind`, `docs/cambios/tipo-de-ajuste-29-11.md`): lo escribe la
+	 * API al crear un UPSELL / DOWNSELL / CHURN con ítem relacionado. La agrupación por producto lo usa para saber si la cantidad del
+	 * ajuste son unidades (suma o resta) o el precio de las que ya había (no cuenta). NULL = ajuste anterior a la marca o ítem base.
+	 */
+	@Column({
+		type: 'text',
+		comment:
+			'Qué cambió el ajuste (solo UPSELL/DOWNSELL/CHURN con related_item_id): quantity = unidades al precio vigente; price = precio de las unidades que ya había; price_and_quantity = renegociación. NULL = ajuste anterior a la marca o ítem base',
+		nullable: true,
+	})
+	adjustment_kind?: string | null;
+
+	/** Precio explícito del producto después del ajuste (regla de Domi 29-11: el precio es un dato, no MRR ÷ cantidad). */
+	@Column({
+		type: 'numeric',
+		precision: 18,
+		scale: 6,
+		comment:
+			'Precio unitario mensual de lista (antes del descuento) con que quedó el producto tras este ajuste. Solo en ajustes que tocan el precio (adjustment_kind price o price_and_quantity); NULL en el resto',
+		nullable: true,
+	})
+	resulting_unit_price?: number | null;
+
+	@Column({
+		type: 'numeric',
+		precision: 7,
+		scale: 4,
+		comment:
+			'Descuento % con que quedó el producto tras este ajuste (0–100). Solo en ajustes que tocan el precio (adjustment_kind price o price_and_quantity); NULL en el resto',
+		nullable: true,
+	})
+	resulting_discount_pct?: number | null;
 
 	@ManyToOne(() => Contract, { onDelete: 'CASCADE' })
 	@JoinColumn({ name: 'contract_id', referencedColumnName: 'id', foreignKeyConstraintName: 'contract_items_contract_id_fkey' })

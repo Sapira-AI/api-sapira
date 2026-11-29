@@ -4,8 +4,10 @@ import { fieldErrorsOf } from '@/core/utils/validation-errors';
 
 import { CATALOG_PRICE_MESSAGES, type CatalogPrice } from './catalog-prices';
 import {
+	adjustmentKindOf,
 	type ChangeInvoiceLineRow,
 	type ChangePlan,
+	currentNetUnit,
 	monthsCeil,
 	planChange,
 	repriceConsumptionLine,
@@ -921,7 +923,7 @@ describe('item_add (M1 alta)', () => {
 });
 
 describe('item_change (M1 precio/cantidad)', () => {
-	it('upsell por cantidad: delta desde la fecha efectiva, línea propia prorrateada y sumada a las PE del mes', () => {
+	it('upsell por cantidad: ajuste desde la fecha efectiva; las Por Emitir del producto se actualizan en su línea y solo el tramo ya empezado va aparte', () => {
 		const plan = planChange(
 			context(),
 			request({ type: 'item_change', items: [{ item_id: LICENCIA, quantity: 12, unit_price: 100 }] }, { reason: 'ok' })
@@ -944,9 +946,20 @@ describe('item_change (M1 precio/cantidad)', () => {
 			merge_into: Array<string | null>;
 		}>;
 
-		// Tramo 15-11 → 30-11 (16/30 × 200 = 106,67) + diciembre 200, en la factura del ciclo 01-12 → PE de diciembre.
-		expect(create.invoices[0].lines.map((line) => line.subtotal)).toEqual([106.67, 200]);
+		// Tramo 15-11 → 30-11 (16/30 × 200 = 106,67), el único con línea propia, en la factura del ciclo 01-12 → PE de diciembre.
+		expect(create.invoices.map((invoice) => invoice.lines.map((line) => line.subtotal))).toEqual([[106.67]]);
 		expect(create.merge_into).toEqual(['inv-12']);
+		// Diciembre (período completo por emitir): la línea de la Licencia pasa de 10 a 12, sin línea aparte (Domi 23-11).
+		expect(ops(plan, 'update_line')).toEqual([
+			expect.objectContaining({
+				line_id: 'line-12-lic',
+				values: expect.objectContaining({ quantity: 12, unit_price: 100, discount_pct: 0, subtotal: 1200 }),
+			}),
+		]);
+		expect(plan.preview.invoices.updated.find((entry) => entry.id === 'inv-12')).toMatchObject({
+			subtotal_before: 1200,
+			subtotal_after: 1506.67,
+		});
 		expect(plan.event).toMatchObject({ type: 'UPSELL', subtype: 'quantity', amount_delta: 200 });
 		expect(plan.preview.contract).toMatchObject({ before: { mrr: 1200 }, after: { mrr: 1400 } });
 		expect(plan.preview.items.groups_after.find((group) => group.product_name === 'Licencia')).toMatchObject({ quantity: 12, mrr: 1200 });
@@ -973,7 +986,7 @@ describe('item_change (M1 precio/cantidad)', () => {
 		const cambio = (items: Array<Record<string, unknown>>, change: Record<string, unknown> = {}, effective = '2026-10-15') =>
 			planChange(octubreEmitido(), request({ type: 'item_change', ...change, items } as never, { effective_date: effective, reason: 'ok' }));
 
-		it('+4 desde el 15-10 con "Cobrar ahora": sin bloqueo, factura suelta 15–31 oct por 17/31 × 193,60 = 106,17; nov y dic suman +193,60; la emitida no se toca', () => {
+		it('+4 desde el 15-10 con "Cobrar ahora": sin bloqueo, factura suelta 15–31 oct por 17/31 × 193,60 = 106,17; nov y dic pasan a 12 en su línea; la emitida no se toca', () => {
 			const plan = cambio([{ item_id: LICENCIA, quantity: 12, unit_price: 48.4 }], { first_period_invoice: 'immediate' });
 
 			expect(plan.preview.blockers).toEqual([]);
@@ -999,18 +1012,28 @@ describe('item_change (M1 precio/cantidad)', () => {
 
 			expect(create.invoices.map((invoice) => [invoice.issue_date, invoice.lines.map((line) => line.subtotal)])).toEqual([
 				['2026-10-15', [106.17]],
-				['2026-11-01', [193.6]],
-				['2026-12-01', [193.6]],
 			]);
 			expect(create.invoices[0].lines[0]).toMatchObject({ billing_period_start: '2026-10-15', billing_period_end: '2026-10-31' });
-			expect(create.merge_into).toEqual([null, 'inv-11', 'inv-12']);
+			expect(create.merge_into).toEqual([null]);
+			// Noviembre y diciembre (Domi 23-11): 8 → 12 en la línea del producto (12 × 48,40 = 580,80), sin línea aparte.
+			expect(
+				(ops(plan, 'update_line') as Array<{ line_id: string; values: Record<string, unknown> }>).map((op) => [
+					op.line_id,
+					op.values.quantity,
+					op.values.unit_price,
+					op.values.subtotal,
+				])
+			).toEqual([
+				['line-11-lic', 12, 48.4, 580.8],
+				['line-12-lic', 12, 48.4, 580.8],
+			]);
 			expect(plan.preview.invoices.created).toHaveLength(1);
 			expect(plan.ops.some((op) => JSON.stringify(op).includes('inv-10'))).toBe(false);
 			expect(plan.event).toMatchObject({ type: 'UPSELL', subtype: 'quantity', amount_delta: 193.6 });
 			expect(plan.preview.items.groups_after.find((group) => group.product_name === 'PATHFINDER+')).toMatchObject({ quantity: 12 });
 		});
 
-		it('misma cotización en ciclo: el tramo 15–31 oct se suma a la factura de noviembre junto con su +193,60', () => {
+		it('misma cotización en ciclo: el tramo 15–31 oct se suma a la factura de noviembre, cuya línea pasa a 12', () => {
 			const plan = cambio([{ item_id: LICENCIA, quantity: 12, unit_price: 48.4 }]);
 			const [create] = ops(plan, 'create_invoices') as Array<{
 				invoices: Array<{ lines: Array<{ subtotal: number }> }>;
@@ -1018,9 +1041,13 @@ describe('item_change (M1 precio/cantidad)', () => {
 			}>;
 
 			expect(plan.preview.blockers).toEqual([]);
-			expect(create.invoices.map((invoice) => invoice.lines.map((line) => line.subtotal))).toEqual([[106.17, 193.6], [193.6]]);
-			expect(create.merge_into).toEqual(['inv-11', 'inv-12']);
+			expect(create.invoices.map((invoice) => invoice.lines.map((line) => line.subtotal))).toEqual([[106.17]]);
+			expect(create.merge_into).toEqual(['inv-11']);
 			expect(plan.preview.invoices.created).toEqual([]);
+			// Noviembre y diciembre pasan a 12 en su línea (580,80); noviembre suma además el tramo de octubre: 580,80 + 200 + 106,17.
+			expect((ops(plan, 'update_line') as Array<{ line_id: string }>).map((op) => op.line_id)).toEqual(['line-11-lic', 'line-12-lic']);
+			expect(plan.preview.invoices.updated.find((entry) => entry.id === 'inv-11')).toMatchObject({ subtotal_after: 886.97 });
+			expect(plan.preview.invoices.updated.find((entry) => entry.id === 'inv-12')).toMatchObject({ subtotal_after: 780.8 });
 		});
 
 		it('upsell por precio (sube el unitario) y por los dos ejes: tampoco bloquean', () => {
@@ -1352,9 +1379,21 @@ describe('item_change (M1 precio/cantidad)', () => {
 			merge_into: Array<string | null>;
 		}>;
 
-		// Tramo 15-09 → 30-09 (16/30 × 200 = 106,67) en la factura del ciclo 01-10 → PE de octubre; nov y dic +200 en sus PE. F-09 no se toca.
-		expect(create.invoices.map((invoice) => invoice.lines.map((line) => line.subtotal))).toEqual([[106.67, 200], [200], [200]]);
-		expect(create.merge_into).toEqual(['inv-10', 'inv-11', 'inv-12']);
+		// Tramo 15-09 → 30-09 (16/30 × 200 = 106,67) en la factura del ciclo 01-10 → PE de octubre; oct, nov y dic pasan a 12 en su línea
+		// (Domi 23-11). F-09 no se toca.
+		expect(create.invoices.map((invoice) => invoice.lines.map((line) => line.subtotal))).toEqual([[106.67]]);
+		expect(create.merge_into).toEqual(['inv-10']);
+		expect(
+			(ops(upsell, 'update_line') as Array<{ line_id: string; values: Record<string, unknown> }>).map((op) => [
+				op.line_id,
+				op.values.quantity,
+				op.values.subtotal,
+			])
+		).toEqual([
+			['line-10-lic', 12, 1200],
+			['line-11-lic', 12, 1200],
+			['line-12-lic', 12, 1200],
+		]);
 		expect(upsell.ops.some((op) => JSON.stringify(op).includes('inv-09'))).toBe(false);
 		expect(
 			fields(() =>
@@ -1513,6 +1552,169 @@ describe('item_change (M1 precio/cantidad)', () => {
 				subtotal_after: 1050,
 			});
 		});
+	});
+});
+
+describe('item_change sobre un ítem con descuento % (soporte SimpliRoute 23-11, CTR-2026-223)', () => {
+	// El caso real: 44 × 968 con 10 % = 871,20 c/u, MRR 38.332,80; la cotización de upsell suma 1 al mismo unitario.
+	const pathfinder = () =>
+		itemRow({
+			product_name: 'PATHFINDER+',
+			quantity: 44,
+			unit_price: 968,
+			annual_unit_price: 11616,
+			discount_type: 'Porcentaje',
+			discount_value: 10,
+			monthly_price: 38332.8,
+			billing_period_price: 38332.8,
+			price: 511104,
+			final_price: 459993.6,
+		});
+	const invoices = () =>
+		['10', '11', '12'].map((mm) => {
+			const invoice = invoiceRow(mm);
+
+			return {
+				...invoice,
+				subtotal: 38532.8,
+				lines: invoice.lines.map((line) =>
+					line.contract_item_id === LICENCIA
+						? {
+								...line,
+								quantity: 44,
+								unit_price: 968,
+								unit_price_invoice: 968,
+								discount_pct: 10,
+								subtotal: 38332.8,
+								subtotal_invoice: 38332.8,
+							}
+						: line
+				),
+			};
+		});
+	const ctx = (overrides: Parameters<typeof context>[0] = {}) =>
+		context({ items: [pathfinder(), soporteRow()], invoices: invoices(), ...overrides });
+	const change = (ref: Record<string, unknown>, overrides: Parameters<typeof request>[1] = {}) =>
+		request({ type: 'item_change', items: [{ item_id: LICENCIA, ...ref }] } as never, {
+			effective_date: '2026-12-01',
+			reason: 'ok',
+			...overrides,
+		});
+
+	it('unitario de lista con el descuento, o unitario neto con descuento 0: los dos dan UPSELL +1 × 871,20', () => {
+		for (const ref of [
+			{ quantity: 45, unit_price: 968, discount_value: 10 },
+			{ quantity: 45, unit_price: 871.2, discount_value: 0 },
+		]) {
+			const plan = planChange(ctx(), change(ref));
+
+			expect(inserted(plan)[0]).toMatchObject({
+				categoria: 'UPSELL',
+				quantity: 1,
+				unit_price: 871.2,
+				start_date: '2026-12-01',
+				related_item_id: LICENCIA,
+			});
+			expect(plan.event).toMatchObject({ type: 'UPSELL', subtype: 'quantity', amount_delta: 871.2 });
+			expect(plan.preview.contract).toMatchObject({ before: { mrr: 38532.8 }, after: { mrr: 39404 } });
+			expect(plan.preview.items.groups_after.find((group) => group.product_name === 'PATHFINDER+')).toMatchObject({ quantity: 45, mrr: 39204 });
+		}
+	});
+
+	it('unitario sin discount_value: 400 en el campo (antes la API volvía a aplicar el 10 % y el upsell quedaba como DOWNSELL −3.049,20)', () => {
+		expect(fields(() => planChange(ctx(), change({ quantity: 45, unit_price: 871.2 })))).toEqual(['change.items.0.discount_value']);
+		expect(fields(() => planChange(ctx(), change({ quantity: 45, unit_price: 968 })))).toEqual(['change.items.0.discount_value']);
+		// Un ítem sin descuento % (o con "Monto fijo") no tiene nada que desambiguar: el pedido sin descuento sigue valiendo.
+		expect(inserted(planChange(context(), change({ quantity: 12, unit_price: 100 }, { effective_date: '2026-11-15' })))[0]).toMatchObject({
+			categoria: 'UPSELL',
+		});
+		const fixed = planChange(
+			ctx({
+				items: [
+					{ ...pathfinder(), discount_type: 'Monto fijo', discount_value: 100, monthly_price: 42592, billing_period_price: 42592 },
+					soporteRow(),
+				],
+			}),
+			change({ quantity: 45, unit_price: 968 })
+		);
+
+		expect(inserted(fixed)[0]).toMatchObject({ categoria: 'UPSELL', quantity: 1, unit_price: 968 });
+	});
+
+	it('origen cotización de upsell o downsell: el cambio no puede salir en la dirección contraria (blocker quote_direction_mismatch)', () => {
+		const origin = { origin: { type: 'quote' as const, quote_id: 'q-1' } };
+		const quote = (quote_type: string) => ({ quote: { id: 'q-1', quote_type, already_applied: false } }) as never;
+		// Upsell cuyo pedido rebaja el mensual (neto con el descuento aplicado otra vez): se bloquea, nada se registra al revés.
+		const wrong = planChange(ctx(quote('upsell')), change({ quantity: 45, unit_price: 871.2, discount_value: 10 }, origin));
+
+		expect(wrong.preview.can_apply).toBe(false);
+		expect(wrong.preview.blockers).toEqual([
+			expect.objectContaining({
+				code: 'quote_direction_mismatch',
+				message: expect.stringContaining('La cotización es de upsell, pero "PATHFINDER+" quedaría con una rebaja'),
+			}),
+		]);
+		// Downsell que sube.
+		expect(planChange(ctx(quote('Downselling')), change({ quantity: 45, unit_price: 968, discount_value: 10 }, origin)).preview.blockers).toEqual(
+			[expect.objectContaining({ code: 'quote_direction_mismatch', message: expect.stringContaining('La cotización es de downsell') })]
+		);
+		// Misma dirección, renegociación (sin dirección) u origen manual: sin bloqueo.
+		expect(planChange(ctx(quote('upsell')), change({ quantity: 45, unit_price: 968, discount_value: 10 }, origin)).preview.blockers).toEqual([]);
+		expect(planChange(ctx(quote('Downselling')), change({ quantity: 40, unit_price: 968, discount_value: 10 }, origin)).preview.blockers).toEqual(
+			[]
+		);
+		expect(
+			planChange(ctx(quote('Renegociación')), change({ quantity: 40, unit_price: 968, discount_value: 10 }, origin)).preview.blockers
+		).toEqual([]);
+		expect(planChange(ctx(), change({ quantity: 40, unit_price: 968, discount_value: 10 })).preview.blockers).toEqual([]);
+	});
+
+	it('facturas afectadas: cada línea trae su descuento, así cantidad × unitario × (1 − descuento) = subtotal (antes y después)', () => {
+		const down = planChange(ctx(), change({ quantity: 40, unit_price: 968, discount_value: 10 }));
+		const december = down.preview.invoices.updated.find((entry) => entry.id === 'inv-12')!;
+		const line = december.detail!.lines.find((row) => row.product_name === 'PATHFINDER+')!;
+
+		expect(line).toMatchObject({
+			status: 'changed',
+			quantity: 40,
+			unit_price: 968,
+			discount_pct: 10,
+			subtotal: 34848,
+			before: { quantity: 44, unit_price: 968, discount_pct: 10, subtotal: 38332.8 },
+		});
+		expect(line.quantity * line.unit_price * (1 - line.discount_pct / 100)).toBeCloseTo(line.subtotal, 2);
+		// Upsell de cantidad desde un inicio de período (Domi 23-11): la misma línea pasa de 44 a 45 con su unitario y su descuento; no
+		// entra una línea aparte por la diferencia.
+		const up = planChange(ctx(), change({ quantity: 45, unit_price: 968, discount_value: 10 }));
+		const lines = up.preview.invoices.updated
+			.find((entry) => entry.id === 'inv-12')!
+			.detail!.lines.filter((row) => row.product_name === 'PATHFINDER+');
+
+		expect(lines.map((row) => [row.status, row.quantity, row.unit_price, row.discount_pct, row.subtotal, row.before?.quantity])).toEqual([
+			['changed', 45, 968, 10, 39204, 44],
+		]);
+		expect(ops(up, 'create_invoices')).toEqual([]);
+		expect(up.preview.invoices.updated.find((entry) => entry.id === 'inv-12')).toMatchObject({ subtotal_before: 38532.8, subtotal_after: 39404 });
+	});
+
+	it('upsell de cantidad: si una Por Emitir del producto no se puede reescribir sin perder cobro, el aumento va con su línea propia (como antes)', () => {
+		const manual = (mm: string) => (mm === '12' ? { quantity_source: 'manual' as const } : {});
+		const edited = ctx({
+			invoices: invoices().map((invoice) => ({
+				...invoice,
+				lines: invoice.lines.map((line) => (line.contract_item_id === LICENCIA ? { ...line, ...manual(invoice.id.slice(-2)) } : line)),
+			})),
+		});
+		const plan = planChange(edited, change({ quantity: 45, unit_price: 968, discount_value: 10 }));
+
+		// La línea de diciembre está editada a mano: nada se reescribe y la diferencia entra como línea propia (1 × 871,20).
+		expect(ops(plan, 'update_line')).toEqual([]);
+		expect((ops(plan, 'create_invoices') as Array<{ merge_into: Array<string | null> }>)[0].merge_into).toEqual(['inv-12']);
+		// Cambio de precio (misma cantidad) o de los dos ejes: no es un upsell de cantidad, sigue con su línea propia.
+		const price = planChange(ctx(), change({ quantity: 44, unit_price: 1000, discount_value: 10 }));
+
+		expect(ops(price, 'update_line')).toEqual([]);
+		expect(ops(price, 'create_invoices')).toHaveLength(1);
 	});
 });
 
@@ -2966,5 +3168,269 @@ describe('repriceConsumptionLine · precio unitario del período (Ransa, Domi 13
 
 		expect(repriceConsumptionLine(line(consumption), item, 0, null).subtotal).toBe(7011.84);
 		expect(repriceConsumptionLine(line(consumption), item, 0, 25).subtotal).toBe(8800);
+	});
+});
+
+/**
+ * Banco de casuísticas del cambio de precio o cantidad (Domi 29-11; `docs/cambios/tipo-de-ajuste-29-11.md`): cada fila de la matriz que
+ * revisamos con Domi es una prueba. Lo que se mira en todas: qué ajuste nace (categoría, cantidad × unitario), **su marca**
+ * (`adjustment_kind`) con el precio con que queda el producto, el subtipo del evento y cómo queda agrupado el producto después del cambio.
+ * Fixture: Licencia 10 × 100 (MRR 1.000) y Soporte 1 × 200, octubre a diciembre Por Emitir.
+ */
+describe('banco de casuísticas: tipo de ajuste explícito (soporte SimpliRoute EOX S02655, 29-11)', () => {
+	const change = (ref: Record<string, unknown>, ctx = context(), overrides: Parameters<typeof request>[1] = {}) =>
+		planChange(
+			ctx,
+			request({ type: 'item_change', items: [{ item_id: LICENCIA, ...ref }] } as never, {
+				effective_date: '2026-12-01',
+				reason: 'ok',
+				...overrides,
+			})
+		);
+	const licencia = (plan: ChangePlan) => plan.preview.items.groups_after.find((group) => group.product_name === 'Licencia');
+	/** Ajuste que ya existe en el contrato (como lo deja la API desde el 29-11, o sin marca si es anterior). */
+	const existing = (overrides: Partial<ReturnType<typeof itemRow>>) =>
+		itemRow({
+			id: 'adj-1',
+			categoria: 'UPSELL',
+			related_item_id: LICENCIA,
+			start_date: '2026-06-01',
+			booking_date: '2026-06-01',
+			discount_type: null,
+			...overrides,
+		});
+
+	describe('a mano, sobre un producto sin cambios anteriores', () => {
+		it.each([
+			['sube la cantidad (10 → 12)', { quantity: 12, unit_price: 100 }, 'UPSELL', 2, 100, 'quantity', null, 'quantity', 12, 1200],
+			['baja la cantidad (10 → 7)', { quantity: 7, unit_price: 100 }, 'DOWNSELL', 3, -100, 'quantity', null, 'quantity', 7, 700],
+			['sube el precio (100 → 110)', { quantity: 10, unit_price: 110 }, 'UPSELL', 10, 10, 'price', 110, 'price', 10, 1100],
+			['baja el precio (100 → 90)', { quantity: 10, unit_price: 90 }, 'DOWNSELL', 10, -10, 'price', 90, 'price', 10, 900],
+			[
+				'cantidad y precio (10 × 100 → 12 × 110)',
+				{ quantity: 12, unit_price: 110 },
+				'UPSELL',
+				2,
+				160,
+				'price_and_quantity',
+				110,
+				'RENEGOTIATION',
+				12,
+				1320,
+			],
+		] as const)('%s', (_, ref, categoria, quantity, unit, kind, resulting, subtype, groupQuantity, groupMrr) => {
+			const plan = change(ref);
+
+			expect(inserted(plan)[0]).toMatchObject({
+				categoria,
+				quantity,
+				unit_price: unit,
+				related_item_id: LICENCIA,
+				adjustment_kind: kind,
+				resulting_unit_price: resulting,
+				resulting_discount_pct: resulting === null ? null : 0,
+			});
+			expect(plan.event).toMatchObject({ type: categoria, subtype });
+			expect(licencia(plan)).toMatchObject({ quantity: groupQuantity, mrr: groupMrr });
+		});
+
+		it('upsell de la misma cantidad que el ítem (10 → 20, el caso EOX: 2 + 2): queda marcado como cantidad y el producto muestra 20', () => {
+			const plan = change({ quantity: 20, unit_price: 100 });
+
+			expect(inserted(plan)[0]).toMatchObject({
+				categoria: 'UPSELL',
+				quantity: 10,
+				unit_price: 100,
+				adjustment_kind: 'quantity',
+				resulting_unit_price: null,
+			});
+			// Antes: la cantidad del ajuste (10) es igual a la del ítem (10) → se tomaba por ajuste de precio y el producto seguía en 10 a 200 c/u.
+			expect(licencia(plan)).toMatchObject({ quantity: 20, mrr: 2000, unit_effective: 100 });
+		});
+
+		it('solo cambia el descuento (10 % → 15 %): es un ajuste de precio y guarda el descuento con que queda', () => {
+			const discounted = itemRow({
+				discount_type: 'Porcentaje',
+				discount_value: 10,
+				monthly_price: 900,
+				billing_period_price: 900,
+				final_price: 10800,
+			});
+			const plan = change({ quantity: 10, unit_price: 100, discount_value: 15 }, context({ items: [discounted, soporteRow()] }));
+
+			expect(inserted(plan)[0]).toMatchObject({
+				categoria: 'DOWNSELL',
+				quantity: 10,
+				unit_price: -5,
+				adjustment_kind: 'price',
+				resulting_unit_price: 100,
+				resulting_discount_pct: 15,
+			});
+			expect(licencia(plan)).toMatchObject({ quantity: 10, mrr: 850 });
+		});
+	});
+
+	describe('secuencias: un cambio después de otro', () => {
+		it('precio y después cantidad: la unidad nueva entra al precio vigente (110) y es un ajuste de cantidad, no una renegociación', () => {
+			const priced = existing({
+				quantity: 10,
+				unit_price: 10,
+				monthly_price: 100,
+				adjustment_kind: 'price',
+				resulting_unit_price: 110,
+				resulting_discount_pct: 0,
+			});
+			const plan = change({ quantity: 11, unit_price: 110, discount_value: 0 }, context({ items: [itemRow(), soporteRow(), priced] }));
+
+			expect(inserted(plan)[0]).toMatchObject({
+				categoria: 'UPSELL',
+				quantity: 1,
+				unit_price: 110,
+				adjustment_kind: 'quantity',
+				resulting_unit_price: null,
+			});
+			expect(plan.event).toMatchObject({ type: 'UPSELL', subtype: 'quantity', amount_delta: 110 });
+			expect(licencia(plan)).toMatchObject({ quantity: 11, mrr: 1210, unit_effective: 110 });
+		});
+
+		it('el mismo pedido sobre un ajuste de precio anterior a la marca: se compara con el ítem original (queda como renegociación, como antes)', () => {
+			const legacy = existing({ quantity: 10, unit_price: 10, monthly_price: 100 });
+			const plan = change({ quantity: 11, unit_price: 110, discount_value: 0 }, context({ items: [itemRow(), soporteRow(), legacy] }));
+
+			expect(inserted(plan)[0]).toMatchObject({
+				categoria: 'UPSELL',
+				quantity: 1,
+				unit_price: 110,
+				adjustment_kind: 'price_and_quantity',
+				resulting_unit_price: 110,
+			});
+			// La cantidad igual se cuenta bien: la marca del ajuste nuevo dice que trae unidades.
+			expect(licencia(plan)).toMatchObject({ quantity: 11, mrr: 1210 });
+		});
+
+		it('cantidad y después precio: el ajuste de precio lleva la cantidad del producto (12), no la del ítem (10), y no suma unidades', () => {
+			const more = existing({ quantity: 2, unit_price: 100, monthly_price: 200, adjustment_kind: 'quantity' });
+			const plan = change({ quantity: 12, unit_price: 110 }, context({ items: [itemRow(), soporteRow(), more] }));
+
+			expect(inserted(plan)[0]).toMatchObject({
+				categoria: 'UPSELL',
+				quantity: 12,
+				unit_price: 10,
+				adjustment_kind: 'price',
+				resulting_unit_price: 110,
+			});
+			// Sin marca, 12 ≠ 10 y el producto mostraba 24.
+			expect(licencia(plan)).toMatchObject({ quantity: 12, mrr: 1320, unit_effective: 110 });
+		});
+
+		it('upsell de igual cantidad y después otro: el segundo parte de 20 (no de 10 a 200 c/u)', () => {
+			const doubled = existing({ quantity: 10, unit_price: 100, monthly_price: 1000, adjustment_kind: 'quantity' });
+			const plan = change({ quantity: 21, unit_price: 100 }, context({ items: [itemRow(), soporteRow(), doubled] }));
+
+			expect(inserted(plan)[0]).toMatchObject({ categoria: 'UPSELL', quantity: 1, unit_price: 100, adjustment_kind: 'quantity' });
+			expect(licencia(plan)).toMatchObject({ quantity: 21, mrr: 2100, unit_effective: 100 });
+		});
+
+		it('el mismo contrato sin marcar (dato de hoy en producción): el producto se lee en 10 a 200 c/u y un +1 se registraría a 200', () => {
+			const unmarked = existing({ quantity: 10, unit_price: 100, monthly_price: 1000 });
+			// Lo que enviaría el formulario partiendo de lo que ve (10 × 200): 11 × 200.
+			const plan = change({ quantity: 11, unit_price: 200 }, context({ items: [itemRow(), soporteRow(), unmarked] }));
+
+			// Queda documentado por qué los ajustes existentes se marcan antes de volver a modificar esos contratos.
+			expect(inserted(plan)[0]).toMatchObject({ categoria: 'UPSELL', quantity: 1, unit_price: 200 });
+		});
+	});
+
+	describe('otros caminos que crean ajustes', () => {
+		it('baja de un producto (item_remove): el espejo queda marcado como cantidad', () => {
+			const [mirror] = inserted(planChange(context(), request({ type: 'item_remove', items: [{ item_id: LICENCIA }] })));
+
+			expect(mirror).toMatchObject({
+				categoria: 'DOWNSELL',
+				quantity: 10,
+				related_item_id: LICENCIA,
+				adjustment_kind: 'quantity',
+				resulting_unit_price: null,
+			});
+		});
+
+		it('agregar un producto que el contrato ya tiene, como ajuste del existente (item_add): son unidades', () => {
+			const plan = planChange(
+				context(),
+				request(
+					{
+						type: 'item_add',
+						items: [{ product_id: PRODUCT_LICENCIA, quantity: 10, unit_price: 100, is_recurring: true, end_date: '2026-12-31' }],
+					} as never,
+					{
+						effective_date: '2026-12-01',
+						reason: 'ok',
+					}
+				)
+			);
+			const [added] = inserted(plan);
+
+			// Sin cuenta, la API lo liga al ítem existente: 10 unidades más sobre un ítem de 10 (antes no se sumaban: mostraba 10).
+			expect(added).toMatchObject({
+				categoria: 'UPSELL',
+				quantity: 10,
+				related_item_id: LICENCIA,
+				adjustment_kind: 'quantity',
+				resulting_unit_price: null,
+			});
+			expect(licencia(plan)).toMatchObject({ quantity: 20, mrr: 2000 });
+		});
+
+		it('un ítem base (alta de un producto nuevo) no lleva marca', () => {
+			const plan = planChange(
+				context(),
+				request(
+					{
+						type: 'item_add',
+						items: [{ product_id: PRODUCT_NUEVO, quantity: 1, unit_price: 500, is_recurring: true, end_date: '2026-12-31' }],
+					} as never,
+					{
+						effective_date: '2026-12-01',
+						reason: 'ok',
+					}
+				)
+			);
+
+			expect(inserted(plan)[0].adjustment_kind ?? null).toBeNull();
+		});
+	});
+
+	describe('adjustmentKindOf y currentNetUnit', () => {
+		it('sin cambio de cantidad es precio; con cambio de cantidad, cantidad o renegociación según cambie el neto por unidad', () => {
+			expect(adjustmentKindOf(0, 100, 110)).toBe('price');
+			expect(adjustmentKindOf(2, 100, 100)).toBe('quantity');
+			expect(adjustmentKindOf(-3, 871.2, 968 * 0.9)).toBe('quantity');
+			expect(adjustmentKindOf(2, 100, 110)).toBe('price_and_quantity');
+		});
+
+		it('el neto vigente es el del último ajuste que tocó el precio; si ninguno, el del ítem con su descuento', () => {
+			const base = itemRow({ unit_price: 968, discount_type: 'Porcentaje', discount_value: 10 });
+			const ids = new Set([LICENCIA, 'a', 'b']);
+			const priced = (id: string, start: string, unit: number, pct: number) =>
+				existing({
+					id,
+					start_date: start,
+					booking_date: start,
+					adjustment_kind: 'price',
+					resulting_unit_price: unit,
+					resulting_discount_pct: pct,
+				});
+
+			expect(currentNetUnit([base], base, ids, '2026-12-01')).toBeCloseTo(871.2, 6);
+			expect(
+				currentNetUnit([base, priced('a', '2026-03-01', 1000, 10), priced('b', '2026-06-01', 900, 5)], base, ids, '2026-12-01')
+			).toBeCloseTo(855, 6);
+			// Un ajuste que todavía no parte a esa fecha no cuenta.
+			expect(
+				currentNetUnit([base, priced('a', '2026-03-01', 1000, 10), priced('b', '2026-06-01', 900, 5)], base, ids, '2026-04-01')
+			).toBeCloseTo(900, 6);
+			// Un ajuste de cantidad no trae precio: no lo cambia.
+			expect(currentNetUnit([base, existing({ id: 'a', adjustment_kind: 'quantity' })], base, ids, '2026-12-01')).toBeCloseTo(871.2, 6);
+		});
 	});
 });

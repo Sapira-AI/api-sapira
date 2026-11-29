@@ -298,4 +298,225 @@ describe('buildItemGroups (ítem madre)', () => {
 			expect(group).toMatchObject({ price: null, metric: null, catalog_price: null, uses_price_model: false });
 		});
 	});
+
+	describe('tipo de ajuste explícito (soporte SimpliRoute EOX S02655 / S07273, 29-11)', () => {
+		// El caso real: RENEWAL 2 × 1,45 + UPSELL 2 × 1,45 desde el 12-11. La tabla mostraba 2 y eran 4.
+		const eox = (kind?: 'quantity' | 'price' | 'price_and_quantity') => [
+			item({
+				id: 'base',
+				categoria: 'RENEWAL',
+				quantity: 2,
+				unit_price: 1.45,
+				monthly_price: 2.9,
+				billing_period_price: 2.9,
+				start_date: '2026-04-28',
+			}),
+			item({
+				id: 'up',
+				categoria: 'UPSELL',
+				quantity: 2,
+				unit_price: 1.45,
+				monthly_price: 2.9,
+				billing_period_price: 2.9,
+				related_item_id: 'base',
+				start_date: '2026-09-12',
+				...(kind ? { adjustment_kind: kind } : {}),
+			}),
+		];
+
+		it('upsell de la misma cantidad que su ítem, marcado como cantidad: suma (2 + 2 = 4 a 1,45)', () => {
+			const [group] = buildItemGroups(eox('quantity'), today);
+
+			expect(group.quantity).toBe(4);
+			expect(group.mrr).toBe(5.8);
+			expect(group.unit_effective).toBeCloseTo(1.45, 6);
+		});
+
+		it('el mismo ajuste sin marca cae a la heurística de siempre (no suma): por eso los existentes se marcan', () => {
+			const [group] = buildItemGroups(eox(), today);
+
+			expect(group.quantity).toBe(2);
+			expect(group.unit_effective).toBeCloseTo(2.9, 6);
+		});
+
+		it('ajuste de precio marcado: no suma, aunque su cantidad no sea la del ítem relacionado (precio después de un cambio de cantidad)', () => {
+			const [group] = buildItemGroups(
+				[
+					item({ id: 'base', quantity: 44, monthly_price: 38332.8 }),
+					item({
+						id: 'up',
+						categoria: 'UPSELL',
+						quantity: 1,
+						monthly_price: 871.2,
+						related_item_id: 'base',
+						start_date: '2026-03-01',
+						adjustment_kind: 'quantity',
+					}),
+					// Sube el precio de las 45 unidades: su cantidad (45) no es la del ítem base (44). Sin marca sumaba 45 unidades más.
+					item({
+						id: 'price',
+						categoria: 'UPSELL',
+						quantity: 45,
+						monthly_price: 405,
+						related_item_id: 'base',
+						start_date: '2026-06-01',
+						adjustment_kind: 'price',
+					}),
+				],
+				today
+			);
+
+			expect(group.quantity).toBe(45);
+			expect(group.mrr).toBe(39609);
+		});
+
+		it('una marca que la base no conoce se trata como sin marca', () => {
+			const [group] = buildItemGroups(
+				[
+					item({ id: 'base', quantity: 5, monthly_price: 50 }),
+					item({ id: 'x', categoria: 'UPSELL', quantity: 5, monthly_price: 25, related_item_id: 'base', adjustment_kind: 'otro' as never }),
+				],
+				today
+			);
+
+			expect(group.quantity).toBe(5);
+		});
+
+		it('renegociación (cantidad y precio): cuenta las unidades; cruzada (sube la cantidad y baja el MRR) llega con cantidad negativa', () => {
+			const [up] = buildItemGroups(
+				[
+					item({ id: 'base', quantity: 44, monthly_price: 38332.8 }),
+					item({
+						id: 'reneg',
+						categoria: 'UPSELL',
+						quantity: 5,
+						monthly_price: 3915,
+						related_item_id: 'base',
+						adjustment_kind: 'price_and_quantity',
+					}),
+				],
+				today
+			);
+			const [crossed] = buildItemGroups(
+				[
+					item({ id: 'base', quantity: 100, monthly_price: 1000 }),
+					// 100 × 10 → 120 × 7: MRR −160 (DOWNSELL) con Δcantidad +20 → `unifiedDelta` guarda −20.
+					item({
+						id: 'reneg',
+						categoria: 'DOWNSELL',
+						quantity: -20,
+						monthly_price: -160,
+						related_item_id: 'base',
+						adjustment_kind: 'price_and_quantity',
+					}),
+				],
+				today
+			);
+
+			expect(up.quantity).toBe(49);
+			expect(crossed.quantity).toBe(120);
+			expect(crossed.unit_effective).toBeCloseTo(7, 6);
+		});
+
+		it('downsell parcial marcado como cantidad: resta', () => {
+			const [group] = buildItemGroups(
+				[
+					item({ id: 'base', quantity: 10, monthly_price: 100 }),
+					item({
+						id: 'down',
+						categoria: 'DOWNSELL',
+						quantity: 3,
+						monthly_price: -30,
+						related_item_id: 'base',
+						adjustment_kind: 'quantity',
+					}),
+				],
+				today
+			);
+
+			expect(group.quantity).toBe(7);
+			expect(group.unit_effective).toBe(10);
+		});
+
+		it('baja total: con la base dada de baja el producto no forma grupo; el espejo marcado no lo revive', () => {
+			const groups = buildItemGroups(
+				[
+					item({ id: 'base', quantity: 10, monthly_price: 100, churn_date: '2026-08-31' }),
+					item({
+						id: 'mirror',
+						categoria: 'CHURN',
+						quantity: 10,
+						monthly_price: -100,
+						related_item_id: 'base',
+						start_date: '2026-09-01',
+						adjustment_kind: 'quantity',
+					}),
+				],
+				today
+			);
+
+			expect(groups).toEqual([]);
+		});
+
+		it('renovación que absorbe ajustes: el RENEWAL nace con la cantidad vigente y su ajuste de precio no suma unidades', () => {
+			const [group] = buildItemGroups(
+				[
+					item({ id: 'old', quantity: 2, monthly_price: 2.9, end_date: '2026-08-31', renewed_by_item_id: 'ren' }),
+					item({
+						id: 'old-up',
+						categoria: 'UPSELL',
+						quantity: 2,
+						monthly_price: 2.9,
+						related_item_id: 'old',
+						end_date: '2026-08-31',
+						adjustment_kind: 'quantity',
+					}),
+					item({
+						id: 'ren',
+						categoria: 'RENEWAL',
+						quantity: 4,
+						monthly_price: 5.8,
+						start_date: '2026-09-01',
+						end_date: '2027-08-31',
+						renews_item_id: 'old',
+					}),
+					item({
+						id: 'ren-price',
+						categoria: 'UPSELL',
+						quantity: 4,
+						monthly_price: 0.4,
+						related_item_id: 'ren',
+						start_date: '2026-09-01',
+						end_date: '2027-08-31',
+						adjustment_kind: 'price',
+					}),
+				],
+				today
+			);
+
+			expect(group.quantity).toBe(4);
+			expect(group.mrr).toBe(6.2);
+		});
+
+		it('reactivación clasificada como UPSELL (su relacionado está dado de baja): cuenta sus unidades', () => {
+			const [group] = buildItemGroups(
+				[
+					item({ id: 'gone', quantity: 3, monthly_price: 30, churn_date: '2026-03-31', end_date: '2026-12-31' }),
+					item({
+						id: 'back',
+						categoria: 'UPSELL',
+						quantity: 3,
+						monthly_price: 30,
+						related_item_id: 'gone',
+						start_date: '2026-08-01',
+						adjustment_kind: 'quantity',
+					}),
+				],
+				today
+			);
+
+			expect(group.quantity).toBe(3);
+			expect(group.unit_effective).toBe(10);
+		});
+	});
 });
