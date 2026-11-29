@@ -430,6 +430,14 @@
    "annual_price": {
     "precision": 18,
     "scale": 2
+   },
+   "resulting_unit_price": {
+    "precision": 18,
+    "scale": 6
+   },
+   "resulting_discount_pct": {
+    "precision": 7,
+    "scale": 4
    }
   },
   "constraints": [
@@ -437,6 +445,11 @@
     "name": "chk_contract_items_price_entry_mode",
     "type": "c",
     "expr": "price_entry_mode = ANY (ARRAY['monthly'::text, 'annual'::text])"
+   },
+   {
+    "name": "contract_items_adjustment_kind_check",
+    "type": "c",
+    "expr": "(adjustment_kind IS NULL) OR (adjustment_kind = ANY (ARRAY['quantity'::text, 'price'::text, 'price_and_quantity'::text]))"
    },
    {
     "name": "contract_items_billing_anchor_day_check",
@@ -518,6 +531,11 @@
     "ondelete": "a",
     "onupdate": "a",
     "def": "FOREIGN KEY (renews_item_id) REFERENCES contract_items(id)"
+   },
+   {
+    "name": "contract_items_resulting_discount_pct_check",
+    "type": "c",
+    "expr": "(resulting_discount_pct IS NULL) OR ((resulting_discount_pct >= (0)::numeric) AND (resulting_discount_pct <= (100)::numeric))"
    },
    {
     "name": "fk_contract_items_holding_id",

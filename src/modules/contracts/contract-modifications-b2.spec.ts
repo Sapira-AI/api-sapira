@@ -1085,3 +1085,173 @@ describe('cotización → contrato: item_add / item_change con quote_item_id (S3
 		).toEqual(['change.items.0.quote_item_id']);
 	});
 });
+
+// ------------------------------------------------------------------ reajuste programado: base del % y línea única (Aragón, 29-11)
+
+/**
+ * Soporte SimpliRoute 29-11, Aragón CTR-2026-108 (`docs/cambios/reajuste-programado-base-y-linea-unica-29-11.md`): reajuste de 15 % con
+ * redondeo a 2 decimales sobre PATHFINDER+ 6 × 1,056 UF (mensual guardado 6,34). La base del % era MRR ÷ cantidad (1,056667 → 1,22) y
+ * el ajuste entraba como línea aparte. Ahora la base es el precio del producto como dato (1,056 → 1,21) y la línea del producto se actualiza.
+ */
+describe('reajuste programado: base del % y línea única (soporte SimpliRoute 29-11, Aragón CTR-2026-108)', () => {
+	const aragon = (overrides: Parameters<typeof itemRow>[0] = {}) =>
+		itemRow({
+			product_name: 'PATHFINDER+',
+			quantity: 6,
+			unit_price: 1.056,
+			annual_unit_price: 12.672,
+			monthly_price: 6.34,
+			billing_period_price: 6.34,
+			price: 76.032,
+			final_price: 76.032,
+			currency: 'CLF',
+			...overrides,
+		});
+	const invoices = () =>
+		['01', '02', '03', '04', '05', '06', '07', '08', '09', '10', '11', '12'].map((mm) => {
+			const invoice = invoiceRow(mm);
+
+			return {
+				...invoice,
+				subtotal: 206.34,
+				lines: invoice.lines.map((line) =>
+					line.contract_item_id === LICENCIA
+						? { ...line, quantity: 6, unit_price: 1.056, unit_price_invoice: 1.056, subtotal: 6.34, subtotal_invoice: 6.34 }
+						: line
+				),
+			};
+		});
+	const onDate = (overrides: Partial<ScheduledChangeRow> = {}) =>
+		pact({ trigger: 'on_date', effective_date: '2026-12-01', next_effective_date: '2026-12-01', value: 15, ...overrides });
+	const apply = (row: ScheduledChangeRow, items = [aragon(), soporteRow()]) => {
+		const ctx = context({ items, invoices: invoices(), scheduled_changes: [row] });
+		const application = pactApplication(ctx, row, {});
+
+		return { application, plan: planChange(ctx, application.request, application.options) };
+	};
+	const ref = (application: ReturnType<typeof pactApplication>) => (application.request.change.items as Array<Record<string, unknown>>)[0];
+
+	it('15 % con redondeo a 2 decimales: 1,056 × 1,15 = 1,2144 → 1,21 (antes 1,22); ajuste 6 × 0,153333, MRR +0,92', () => {
+		const { application, plan } = apply(onDate());
+
+		expect(ref(application)).toMatchObject({ item_id: LICENCIA, quantity: 6, unit_price: 1.21 });
+		expect(inserted(plan)[0]).toMatchObject({
+			categoria: 'UPSELL',
+			quantity: 6,
+			unit_price: 0.153333,
+			start_date: '2026-12-01',
+			adjustment_kind: 'price',
+			resulting_unit_price: 1.21,
+			resulting_discount_pct: 0,
+		});
+		expect(plan.event).toMatchObject({ type: 'UPSELL', subtype: 'price_step', amount_delta: 0.92 });
+	});
+
+	it('una sola línea en la factura: la del producto pasa a 6 × 1,21 = 7,26 (cantidad × unitario = subtotal); no entra una línea del ajuste', () => {
+		const { plan } = apply(onDate());
+
+		expect(ops(plan, 'create_invoices')).toEqual([]);
+		expect(
+			ops(plan, 'update_line').map((op) => [op.invoice_id, op.line_id, op.values.quantity, op.values.unit_price, op.values.subtotal])
+		).toEqual([['inv-12', 'line-12-lic', 6, 1.21, 7.26]]);
+		expect(plan.preview.invoices.updated.map((invoice) => [invoice.id, invoice.subtotal_before, invoice.subtotal_after])).toEqual([
+			['inv-12', 206.34, 207.26],
+		]);
+		// El producto queda agrupado en 6 a 1,21 y su próxima factura calza con lo que factura por período.
+		expect(plan.preview.items.groups_after.find((group) => group.product_name === 'PATHFINDER+')).toMatchObject({ quantity: 6, mrr: 7.26 });
+	});
+
+	it.each([
+		['unit_2', 1.21],
+		['unit_0', 1],
+		['monthly_0', 1.166667],
+		['none', 1.2144],
+	] as const)('redondeo %s: el unitario nuevo es %s (se redondea una sola vez, sobre 1,056 × 1,15)', (rounding, unit) => {
+		expect(ref(apply(onDate({ rounding })).application).unit_price).toBeCloseTo(unit, 6);
+	});
+
+	it('con descuento %: la base es el unitario de lista del ítem y el descuento viaja explícito', () => {
+		const discounted = aragon({ discount_type: 'Porcentaje', discount_value: 10, monthly_price: 5.7, billing_period_price: 5.7 });
+		const { application } = apply(onDate(), [discounted, soporteRow()]);
+
+		expect(ref(application)).toMatchObject({ quantity: 6, unit_price: 1.21, discount_value: 10 });
+	});
+
+	it('con un ajuste de precio anterior marcado: la base es el precio que dejó ese ajuste (1,20), no el del ítem ni MRR ÷ cantidad', () => {
+		const previous = itemRow({
+			id: 'adj-prev',
+			product_name: 'PATHFINDER+',
+			categoria: 'UPSELL',
+			related_item_id: LICENCIA,
+			quantity: 6,
+			unit_price: 0.143333,
+			monthly_price: 0.86,
+			billing_period_price: 0.86,
+			start_date: '2026-06-01',
+			booking_date: '2026-06-01',
+			currency: 'CLF',
+			adjustment_kind: 'price',
+			resulting_unit_price: 1.2,
+			resulting_discount_pct: 0,
+		});
+		const { application } = apply(onDate(), [aragon(), soporteRow(), previous]);
+
+		// 1,20 × 1,15 = 1,38. Con MRR ÷ cantidad (7,20 ÷ 6) daba lo mismo aquí; con el ítem (1,056) daría 1,21.
+		expect(ref(application)).toMatchObject({ quantity: 6, unit_price: 1.38 });
+	});
+
+	it('con un ajuste anterior sin marca (dato antiguo): el precio del ítem no reproduce el MRR y cae a MRR ÷ cantidad, como antes', () => {
+		const legacy = itemRow({
+			id: 'adj-old',
+			product_name: 'PATHFINDER+',
+			categoria: 'UPSELL',
+			related_item_id: LICENCIA,
+			quantity: 6,
+			unit_price: 0.143333,
+			monthly_price: 0.86,
+			billing_period_price: 0.86,
+			start_date: '2026-06-01',
+			currency: 'CLF',
+		});
+		const { application } = apply(onDate(), [aragon(), soporteRow(), legacy]);
+
+		// (6,34 + 0,86) ÷ 6 = 1,20 → × 1,15 = 1,38.
+		expect(ref(application)).toMatchObject({ quantity: 6, unit_price: 1.38 });
+	});
+
+	it('cambio programado de cantidad: el unitario del pedido es el del ítem (1,056), no 1,056667', () => {
+		const { application, plan } = apply(onDate({ kind: 'quantity', value: 8 }));
+
+		expect(ref(application)).toMatchObject({ quantity: 8, unit_price: 1.056 });
+		expect(inserted(plan)[0]).toMatchObject({ categoria: 'UPSELL', quantity: 2, adjustment_kind: 'quantity' });
+	});
+
+	it('renovación con 15 % pactado sobre un producto que absorbió un ajuste de precio: parte del precio vigente como dato', () => {
+		const previous = itemRow({
+			id: 'adj-prev',
+			product_name: 'PATHFINDER+',
+			categoria: 'UPSELL',
+			related_item_id: LICENCIA,
+			quantity: 6,
+			unit_price: 0.143333,
+			monthly_price: 0.86,
+			billing_period_price: 0.86,
+			start_date: '2026-06-01',
+			booking_date: '2026-06-01',
+			currency: 'CLF',
+			adjustment_kind: 'price',
+			resulting_unit_price: 1.2,
+			resulting_discount_pct: 0,
+		});
+		const row = pact({ value: 15 });
+		const plan = planChange(
+			context({ items: [aragon(), soporteRow(), previous], invoices: invoices(), scheduled_changes: [row] }),
+			request({ type: 'renewal', items: [{ item_id: LICENCIA }] }, { reason: 'ok' })
+		);
+		const [renewal, adjustment] = inserted(plan);
+
+		// El RENEWAL nace a 1,20 (el precio vigente), no a 1,056 ni a un MRR ÷ cantidad con decimales de más; el pacto lo lleva a 1,38.
+		expect(renewal).toMatchObject({ categoria: 'RENEWAL', quantity: 6, unit_price: 1.2 });
+		expect(adjustment).toMatchObject({ categoria: 'UPSELL', quantity: 6, adjustment_kind: 'price', resulting_unit_price: 1.38 });
+	});
+});

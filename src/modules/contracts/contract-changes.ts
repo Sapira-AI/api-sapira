@@ -3072,6 +3072,47 @@ export function currentNetUnit(
 	return num(item.unit_price ?? num(item.annual_unit_price) / 12) * (1 - pct / 100);
 }
 
+/**
+ * Precio vigente de un producto como **dato** (Domi 29-11: "el precio es un campo explícito, precio unitario y descuento"): el unitario
+ * mensual de lista y el descuento % que dejó el último ajuste que tocó el precio (`resulting_*`) o, si ninguno lo tocó, los del ítem.
+ *
+ * Es la base de todo cálculo sobre el precio (un reajuste de 15 %, una renovación, un cambio de plazo). Antes la base era MRR ÷ cantidad,
+ * y el MRR guardado va a 2 decimales: en Aragón CTR-2026-108, 6 × 1,056 UF daba 6,34 ÷ 6 = 1,056667 y el 15 % quedó en 1,22 en vez de 1,21.
+ *
+ * El dato solo vale si reproduce el MRR del producto (cantidad × unitario × (1 − descuento), con la holgura del redondeo a 2 decimales de
+ * cada ítem). Si no lo reproduce (ajustes anteriores a la marca, o unidades sumadas a otro precio), `explicit` es false y se devuelve el
+ * unitario que sí lo reproduce, MRR ÷ (cantidad × (1 − descuento del ítem)), como último recurso.
+ */
+export function currentListPrice(
+	items: Parameters<typeof currentNetUnit>[0],
+	item: Pick<ChangeItemRow, 'unit_price' | 'annual_unit_price' | 'discount_type' | 'discount_value' | 'quantity'>,
+	group: { quantity: number | null; mrr: number; item_ids: string[] },
+	asOf: string
+): { unit: number; pct: number; explicit: boolean } {
+	const groupIds = new Set(group.item_ids);
+	const latest = items
+		.filter(
+			(row) =>
+				groupIds.has(row.id) &&
+				row.resulting_unit_price !== null &&
+				row.resulting_unit_price !== undefined &&
+				!row.churn_date &&
+				(row.start_date ?? '') <= asOf &&
+				(!row.end_date || row.end_date >= asOf)
+		)
+		.sort((a, b) => `${b.start_date ?? ''}|${b.booking_date ?? ''}`.localeCompare(`${a.start_date ?? ''}|${a.booking_date ?? ''}`))[0];
+	const itemPct = item.discount_type === 'Porcentaje' ? num(item.discount_value) : 0;
+	const unit = latest ? num(latest.resulting_unit_price) : num(item.unit_price ?? num(item.annual_unit_price) / 12);
+	const pct = latest ? num(latest.resulting_discount_pct) : itemPct;
+	const quantity = group.quantity ?? num(item.quantity);
+	// Cada ítem del producto guarda su mensual a 2 decimales: medio centavo de holgura por ítem.
+	const tolerance = 0.005 * group.item_ids.length + 0.005;
+
+	if (Math.abs(quantity * unit * (1 - pct / 100) - group.mrr) <= tolerance) return { unit, pct, explicit: true };
+
+	return { unit: quantity > 0 && itemPct < 100 ? group.mrr / (quantity * (1 - itemPct / 100)) : unit, pct: itemPct, explicit: false };
+}
+
 // ------------------------------------------------------------------ cobro en exceso de períodos emitidos (compensación)
 
 /** Cobro en exceso de un producto en períodos ya emitidos y dónde se compensa (`change.issued_overcharge = compensate_next`). */
@@ -4067,8 +4108,13 @@ export function planRenewal(ctx: ChangeContext, req: ContractChangeRequestDto, o
 		const group = buildItemGroups([item, ...children], item.end_date)[0];
 		const quantity = group?.quantity ?? num(item.quantity);
 		const mrr = group?.mrr ?? itemMonthly(item);
-		const pct = item.discount_type === 'Porcentaje' ? num(item.discount_value) : 0;
-		const unit = children.length ? round6(mrr / (quantity * (1 - pct / 100))) : num(item.unit_price ?? num(item.annual_unit_price) / 12);
+		// Valor vigente con que nace el RENEWAL: el precio del producto como dato (29-11). Con ajustes absorbidos, el que dejó el último
+		// que tocó el precio; MRR ÷ cantidad solo si ese dato no reproduce el MRR (ajustes anteriores a la marca).
+		const vigente = children.length
+			? currentListPrice([item, ...children], item, { quantity, mrr, item_ids: [item.id, ...children.map((child) => child.id)] }, item.end_date)
+			: null;
+		const pct = vigente ? vigente.pct : item.discount_type === 'Porcentaje' ? num(item.discount_value) : 0;
+		const unit = vigente ? round6(vigente.unit) : num(item.unit_price ?? num(item.annual_unit_price) / 12);
 		const key = p.newKey();
 		const annual = item.price_entry_mode === 'annual';
 
@@ -4912,8 +4958,10 @@ function planReterm(
 	p.assertNoUnified(cutIds, cut);
 	const quantity = group?.quantity ?? num(item.quantity);
 	const mrr = group?.mrr ?? itemMonthly(item);
-	const pct = item.discount_type === 'Porcentaje' ? num(item.discount_value) : 0;
-	const unit = quantity > 0 && pct < 100 ? round6(mrr / (quantity * (1 - pct / 100))) : num(item.unit_price);
+	// Valor vigente como dato (29-11): el precio del ítem o el que dejó el último ajuste de precio; MRR ÷ cantidad solo como último recurso.
+	const vigente = currentListPrice(ctx.items, item, { quantity, mrr, item_ids: [...cutIds] }, addDays(cut, -1));
+	const pct = vigente.pct;
+	const unit = round6(vigente.unit);
 	const frequencyAfter = String(ref.billing_frequency ?? item.billing_frequency ?? 'Mensual');
 	const termAfter = ref.term_months !== undefined && ref.term_months !== null ? Number(ref.term_months) : monthsCeil(cut, item.end_date);
 	const end = itemEndDate(cut, termAfter);
@@ -5801,10 +5849,12 @@ export function planItemChange(ctx: ChangeContext, req: ContractChangeRequestDto
 				}
 			}
 		} else {
-			// Upsell de cantidad al mismo unitario (Domi 23-11, CTR-2026-223): las Por Emitir del producto se **actualizan** (44 → 45 en su
-			// misma línea, con su unitario y su descuento); no entra una línea aparte por la diferencia. Solo los días que no caben en una
-			// línea que se pueda reescribir (el resto de un período ya emitido o ya empezado) van como línea propia prorrateada, como siempre.
-			const candidate = delta.quantity_delta !== 0 && !bothAxes ? quantityUpsellMerge(ctx, item, groupIds, start, frontier, itemAnchor) : null;
+			// Línea única (Domi 23-11 CTR-2026-223 para la cantidad; 29-11 Aragón CTR-2026-108 para el precio): todo aumento sobre un producto
+			// del contrato —cantidad, precio o los dos; a mano, desde cotización, programado o en lote— **actualiza la línea del producto**
+			// en las Por Emitir (44 → 45; 6 × 12,672 → 6 × 14,52). No entra una línea aparte por la diferencia. Solo los días que no caben en
+			// una línea que se pueda reescribir (el resto de un período ya emitido o ya empezado) van como línea propia prorrateada, como
+			// siempre. `net_line: false` en el pedido pide la línea aparte a propósito.
+			const candidate = ref.net_line === false ? null : quantityUpsellMerge(ctx, item, groupIds, start, frontier, itemAnchor);
 			// Multimoneda con tramo previo: la línea propia del tramo se suma a una Por Emitir que valoriza por línea; va como antes.
 			const merge = candidate && !(candidate.head_end && p.multicurrency) ? candidate : null;
 
@@ -5825,7 +5875,9 @@ export function planItemChange(ctx: ChangeContext, req: ContractChangeRequestDto
 				for (const { invoice, base, others } of merge.rows) {
 					for (const line of others) p.deleteLine(invoice, line);
 					const months = monthsBetween(base.billing_period_start!, base.billing_period_end!, itemAnchor);
-					const subtotal = round2(delta.monthly_new * months);
+					// Como el motor de facturas: cantidad × unitario × (1 − descuento) × meses, redondeado una vez. Desde el mensual a 2 decimales
+					// (6 × 1,056 = 6,34) la línea no calzaba con cantidad × unitario (76,08 contra 76,03).
+					const subtotal = round2(num(ref.quantity) * unitNew * (1 - pct / 100) * months);
 					const tax = round2((subtotal * invoice.tax_rate) / 100);
 					const before = base.subtotal;
 
@@ -5840,7 +5892,7 @@ export function planItemChange(ctx: ChangeContext, req: ContractChangeRequestDto
 							tax_amount: tax,
 							total: round2(subtotal + tax),
 						},
-						'cantidad actualizada en la línea del producto'
+						kind === 'quantity' ? 'cantidad actualizada en la línea del producto' : 'línea del producto al valor nuevo'
 					);
 					// `updateLine` no mueve el neto de la PE (lo recalcula el cierre de encabezados); la línea del tramo previo que se le suma
 					// después sí parte de él.
@@ -9482,8 +9534,16 @@ export function planScheduledChangeRevert(ctx: ChangeContext, req: ContractChang
 		const siblings = ctx.items.filter((row) => row.related_item_id === parent.id && !adjustmentIds.has(row.id) && !row.churn_date);
 		const groupIds = new Set([parent.id, adjustment.id, ...siblings.map((row) => row.id)]);
 		const ownLines = ctx.invoices.some((invoice) => invoice.lines.some((line) => line.contract_item_id === adjustment.id));
+		// Línea única desde el 29-11: el ajuste puede no tener línea propia en ninguna factura, o tenerla solo en un tramo (días de un período
+		// ya emitido o empezado) y estar fundido en la línea del producto en los períodos siguientes.
+		const mergedSomewhere = ctx.invoices.some(
+			(invoice) =>
+				isEditablePending(invoice) &&
+				invoice.lines.some((line) => line.contract_item_id === parent.id && (line.billing_period_start ?? '') >= start) &&
+				!invoice.lines.some((line) => line.contract_item_id === adjustment.id)
+		);
 		// Reducción (o ajuste fundido en la línea del ítem): las líneas del grupo llevan el valor neto → se rehacen desde el inicio del ajuste.
-		const net = adjustment.categoria === 'DOWNSELL' || !ownLines;
+		const net = adjustment.categoria === 'DOWNSELL' || !ownLines || mergedSomewhere;
 		const inScope = (line: ChangeInvoiceLineRow) =>
 			net
 				? Boolean(line.contract_item_id && groupIds.has(line.contract_item_id) && (line.billing_period_start ?? '') >= start)

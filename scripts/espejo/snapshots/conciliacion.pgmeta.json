@@ -2,7 +2,7 @@
  "bank_movements": {
   "name": "public.bank_movements",
   "rls_enabled": true,
-  "rows": 167,
+  "rows": 216,
   "columns": [
    {
     "name": "id",
@@ -293,7 +293,7 @@
  "bank_upload_batches": {
   "name": "public.bank_upload_batches",
   "rls_enabled": true,
-  "rows": 10,
+  "rows": 17,
   "columns": [
    {
     "name": "id",

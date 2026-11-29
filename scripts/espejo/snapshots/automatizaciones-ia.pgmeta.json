@@ -616,7 +616,7 @@
  "ai_runs": {
   "name": "public.ai_runs",
   "rls_enabled": true,
-  "rows": 0,
+  "rows": 22,
   "columns": [
    {
     "name": "id",
@@ -759,7 +759,7 @@
  "ai_messages": {
   "name": "public.ai_messages",
   "rls_enabled": true,
-  "rows": 0,
+  "rows": 85,
   "columns": [
    {
     "name": "id",
@@ -979,7 +979,7 @@
  "app_notifications": {
   "name": "public.app_notifications",
   "rls_enabled": true,
-  "rows": 173,
+  "rows": 182,
   "columns": [
    {
     "name": "id",
@@ -1221,7 +1221,7 @@
  "app_notification_recipients": {
   "name": "public.app_notification_recipients",
   "rls_enabled": true,
-  "rows": 1043,
+  "rows": 1095,
   "columns": [
    {
     "name": "id",

@@ -799,7 +799,7 @@
 		{
 			"name": "public.ai_messages",
 			"rls_enabled": true,
-			"rows": 0,
+			"rows": 85,
 			"columns": [
 				{
 					"name": "id",
@@ -909,7 +909,7 @@
 		{
 			"name": "public.ai_runs",
 			"rls_enabled": true,
-			"rows": 0,
+			"rows": 22,
 			"columns": [
 				{
 					"name": "id",
@@ -1052,7 +1052,7 @@
 		{
 			"name": "public.app_notification_recipients",
 			"rls_enabled": true,
-			"rows": 1043,
+			"rows": 1095,
 			"columns": [
 				{
 					"name": "id",
@@ -1155,7 +1155,7 @@
 		{
 			"name": "public.app_notifications",
 			"rls_enabled": true,
-			"rows": 173,
+			"rows": 182,
 			"columns": [
 				{
 					"name": "id",
@@ -1476,7 +1476,7 @@
 		{
 			"name": "public.bank_movements",
 			"rls_enabled": true,
-			"rows": 167,
+			"rows": 216,
 			"columns": [
 				{
 					"name": "id",
@@ -1767,7 +1767,7 @@
 		{
 			"name": "public.bank_upload_batches",
 			"rls_enabled": true,
-			"rows": 10,
+			"rows": 17,
 			"columns": [
 				{
 					"name": "id",
@@ -2503,7 +2503,7 @@
 		{
 			"name": "public.budget_lines",
 			"rls_enabled": true,
-			"rows": 0,
+			"rows": 94,
 			"columns": [
 				{
 					"name": "id",
@@ -2635,7 +2635,7 @@
 		{
 			"name": "public.budgets",
 			"rls_enabled": true,
-			"rows": 0,
+			"rows": 1,
 			"columns": [
 				{
 					"name": "id",
@@ -2980,7 +2980,7 @@
 		{
 			"name": "public.client_activity_notes",
 			"rls_enabled": true,
-			"rows": 1,
+			"rows": 7,
 			"columns": [
 				{
 					"name": "id",
@@ -6739,7 +6739,7 @@
 		{
 			"name": "public.consumption_entries",
 			"rls_enabled": true,
-			"rows": 385,
+			"rows": 443,
 			"columns": [
 				{
 					"name": "id",
@@ -7055,7 +7055,7 @@
 		{
 			"name": "public.consumption_entry_revisions",
 			"rls_enabled": true,
-			"rows": 397,
+			"rows": 487,
 			"columns": [
 				{
 					"name": "id",
@@ -8970,7 +8970,7 @@
 		{
 			"name": "public.contract_items",
 			"rls_enabled": true,
-			"rows": 1500,
+			"rows": 1546,
 			"columns": [
 				{
 					"name": "id",
@@ -9416,6 +9416,39 @@
 						"updatable"
 					],
 					"comment": "Ciclo propio del ítem (1–31): sus períodos parten ese día, sin tramo prorrateado, y emite en su propia fecha. NULL = ciclo del contrato (contracts.billing_anchor_day)"
+				},
+				{
+					"name": "adjustment_kind",
+					"data_type": "text",
+					"format": "text",
+					"type": "text",
+					"options": [
+						"nullable",
+						"updatable"
+					],
+					"comment": "Qué cambió el ajuste (solo UPSELL/DOWNSELL/CHURN con related_item_id): quantity = unidades al precio vigente; price = precio de las unidades que ya había; price_and_quantity = renegociación. NULL = ajuste anterior a la marca o ítem base"
+				},
+				{
+					"name": "resulting_unit_price",
+					"data_type": "numeric",
+					"format": "numeric",
+					"type": "numeric(18,6)",
+					"options": [
+						"nullable",
+						"updatable"
+					],
+					"comment": "Precio unitario mensual de lista (antes del descuento) con que quedó el producto tras este ajuste. Solo en ajustes que tocan el precio (adjustment_kind price o price_and_quantity); NULL en el resto"
+				},
+				{
+					"name": "resulting_discount_pct",
+					"data_type": "numeric",
+					"format": "numeric",
+					"type": "numeric(7,4)",
+					"options": [
+						"nullable",
+						"updatable"
+					],
+					"comment": "Descuento % con que quedó el producto tras este ajuste (0–100). Solo en ajustes que tocan el precio (adjustment_kind price o price_and_quantity); NULL en el resto"
 				}
 			],
 			"primary_keys": [
@@ -9625,7 +9658,7 @@
 		{
 			"name": "public.contract_lifecycle_events",
 			"rls_enabled": true,
-			"rows": 1998,
+			"rows": 2810,
 			"columns": [
 				{
 					"name": "id",
@@ -10073,7 +10106,7 @@
 		{
 			"name": "public.contract_scheduled_changes",
 			"rls_enabled": true,
-			"rows": 2,
+			"rows": 15,
 			"columns": [
 				{
 					"name": "id",
@@ -10672,7 +10705,7 @@
 		{
 			"name": "public.contracts",
 			"rls_enabled": true,
-			"rows": 898,
+			"rows": 906,
 			"columns": [
 				{
 					"name": "id",
@@ -14683,7 +14716,7 @@
 		{
 			"name": "public.invoice_adjustments",
 			"rls_enabled": true,
-			"rows": 12,
+			"rows": 15,
 			"columns": [
 				{
 					"name": "id",
@@ -15350,7 +15383,7 @@
 		{
 			"name": "public.invoice_items",
 			"rls_enabled": true,
-			"rows": 12438,
+			"rows": 12898,
 			"columns": [
 				{
 					"name": "id",
@@ -16378,7 +16411,7 @@
 		{
 			"name": "public.invoice_payments",
 			"rls_enabled": true,
-			"rows": 243,
+			"rows": 300,
 			"columns": [
 				{
 					"name": "id",
@@ -16682,7 +16715,7 @@
 		{
 			"name": "public.invoice_references",
 			"rls_enabled": true,
-			"rows": 368,
+			"rows": 439,
 			"columns": [
 				{
 					"name": "id",
@@ -17069,7 +17102,7 @@
 		{
 			"name": "public.invoices",
 			"rls_enabled": true,
-			"rows": 10387,
+			"rows": 10629,
 			"columns": [
 				{
 					"name": "id",
@@ -19685,7 +19718,7 @@
 		{
 			"name": "public.notification_email_log",
 			"rls_enabled": true,
-			"rows": 378,
+			"rows": 473,
 			"columns": [
 				{
 					"name": "id",
@@ -22421,7 +22454,7 @@
 		{
 			"name": "public.quote_events",
 			"rls_enabled": true,
-			"rows": 51,
+			"rows": 107,
 			"columns": [
 				{
 					"name": "id",
@@ -23199,7 +23232,7 @@
 		{
 			"name": "public.quotes",
 			"rls_enabled": true,
-			"rows": 456,
+			"rows": 485,
 			"columns": [
 				{
 					"name": "id",
@@ -23874,7 +23907,7 @@
 		{
 			"name": "public.revenue_schedule_monthly",
 			"rls_enabled": true,
-			"rows": 21768,
+			"rows": 27226,
 			"columns": [
 				{
 					"name": "id",
@@ -24738,7 +24771,7 @@
 		{
 			"name": "public.salesforce_accounts_stg",
 			"rls_enabled": true,
-			"rows": 260,
+			"rows": 271,
 			"columns": [
 				{
 					"name": "id",
@@ -25289,7 +25322,7 @@
 		{
 			"name": "public.salesforce_line_items_stg",
 			"rls_enabled": true,
-			"rows": 222,
+			"rows": 235,
 			"columns": [
 				{
 					"name": "id",
@@ -25888,7 +25921,7 @@
 		{
 			"name": "public.salesforce_opportunities_stg",
 			"rls_enabled": true,
-			"rows": 204,
+			"rows": 217,
 			"columns": [
 				{
 					"name": "id",
@@ -27861,7 +27894,7 @@
 		{
 			"name": "public.stripe_customers_bigquery",
 			"rls_enabled": true,
-			"rows": 27686,
+			"rows": 27693,
 			"columns": [
 				{
 					"name": "id",
@@ -27989,7 +28022,7 @@
 		{
 			"name": "public.stripe_customers_stg",
 			"rls_enabled": true,
-			"rows": 516,
+			"rows": 430,
 			"columns": [
 				{
 					"name": "id",
@@ -28131,7 +28164,7 @@
 		{
 			"name": "public.stripe_invoices_stg",
 			"rls_enabled": true,
-			"rows": 4806,
+			"rows": 4305,
 			"columns": [
 				{
 					"name": "id",
@@ -28388,7 +28421,7 @@
 		{
 			"name": "public.stripe_subscriptions_stg",
 			"rls_enabled": true,
-			"rows": 500,
+			"rows": 504,
 			"columns": [
 				{
 					"name": "id",
@@ -28530,7 +28563,7 @@
 		{
 			"name": "public.stripe_sync_jobs",
 			"rls_enabled": true,
-			"rows": 259,
+			"rows": 268,
 			"columns": [
 				{
 					"name": "id",
@@ -29676,7 +29709,7 @@
 		{
 			"name": "public.user_holdings",
 			"rls_enabled": true,
-			"rows": 41,
+			"rows": 42,
 			"columns": [
 				{
 					"name": "user_id",
