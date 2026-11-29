@@ -152,7 +152,13 @@ export function pactApplication(ctx: ChangeContext, pact: ScheduledChangeRow, dt
 		const pct = item.discount_type === 'Porcentaje' ? toNumber(item.discount_value) : 0;
 		const mrr = group?.mrr ?? itemMonthly(item);
 		const unit = quantity > 0 && pct < 100 ? mrr / (quantity * (1 - pct / 100)) : toNumber(item.unit_price);
-		const ref: Record<string, unknown> = { item_id: item.id, quantity, unit_price: Math.round(unit * 1e6) / 1e6 };
+		// Unitario de lista y descuento % del ítem, los dos explícitos (regla del pedido de `item_change`: con descuento, la API lo exige).
+		const ref: Record<string, unknown> = {
+			item_id: item.id,
+			quantity,
+			unit_price: Math.round(unit * 1e6) / 1e6,
+			...(pct > 0 ? { discount_value: pct } : {}),
+		};
 
 		switch (pact.kind) {
 			case 'quantity':

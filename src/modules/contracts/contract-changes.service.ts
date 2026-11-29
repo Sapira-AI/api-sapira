@@ -49,6 +49,7 @@ import { cleanPaymentTerms, QUOTE_CONTRACT_CREATED_STAGE, resolveUserId } from '
 import { ContractInvoiceConsolidationService } from './contract-invoice-consolidation.service';
 import { ContractInvoiceDescriptionsService } from './contract-invoice-descriptions.service';
 import { ContractInvoiceEditService, type PendingTermsPlan } from './contract-invoice-edit.service';
+import { ADJUSTMENT_COLUMNS, toAdjustmentKind } from './contract-items';
 import { SYSTEM_ACTOR_ID } from './contract-renewals';
 import { ContractsService } from './contracts.service';
 import { parseStoredTemplate } from './invoice-description';
@@ -795,13 +796,15 @@ export class ContractChangesService {
 							quantity, unit_price, annual_unit_price, price_entry_mode, discount_type, discount_value,
 							price, final_price, currency, billing_frequency, billing_method, start_date, end_date, term_months,
 							is_recurring, related_item_id, renews_item_id, booking_date, auto_renew, price_id, quote_item_id,
-							annual_price, monthly_price, billing_period_price, billing_anchor_day
+							annual_price, monthly_price, billing_period_price, billing_anchor_day,
+							adjustment_kind, resulting_unit_price, resulting_discount_pct
 						) VALUES (
 							$1, $2, $3, $4, $5, $6, $7, $8,
 							$9, $10, $11, $12, $13, $14,
 							$15, $16, $17, $18, $19, $20, $21, $22,
 							$23, $24, $25, $26, $27, $28, $29,
-							$30, $31, $32, $33
+							$30, $31, $32, $33,
+							$34, $35, $36
 						) RETURNING id`,
 						[
 							contract.id,
@@ -839,6 +842,10 @@ export class ContractChangesService {
 							prices.billing_period_price,
 							// §9.3.9: ciclo propio del ítem (NULL = el del contrato).
 							item.billing_anchor_day ?? null,
+							// 29-11: qué cambió el ajuste y el precio con que queda el producto (NULL en un ítem que no es ajuste).
+							item.adjustment_kind ?? null,
+							item.resulting_unit_price ?? null,
+							item.resulting_discount_pct ?? null,
 						]
 					)) as Row[];
 					const id = String(row.id);
@@ -1683,7 +1690,8 @@ export class ContractChangesService {
 					ci.monthly_price, ci.billing_period_price, ci.price, ci.final_price, ci.term_months, ci.billing_frequency, ci.billing_method,
 					ci.is_recurring, ci.start_date::text AS start_date, ci.end_date::text AS end_date,
 					ci.booking_date::text AS booking_date, ci.churn_date::text AS churn_date,
-					ci.related_item_id, ci.renews_item_id, ci.renewed_by_item_id, ci.auto_renew, ci.currency, ci.billing_anchor_day, ${PRICE_COLUMNS}
+					ci.related_item_id, ci.renews_item_id, ci.renewed_by_item_id, ci.auto_renew, ci.currency, ci.billing_anchor_day,
+					${ADJUSTMENT_COLUMNS}, ${PRICE_COLUMNS}
 				FROM contract_items ci
 				LEFT JOIN prices p ON p.id = ci.price_id
 				WHERE ci.contract_id = $1 AND ci.holding_id = $2
@@ -1875,6 +1883,9 @@ export class ContractChangesService {
 			currency: toText(row.currency),
 			price_id: toText(row.price_id),
 			billing_anchor_day: toNullableNumber(row.billing_anchor_day),
+			adjustment_kind: toAdjustmentKind(row.adjustment_kind),
+			resulting_unit_price: toNullableNumber(row.resulting_unit_price),
+			resulting_discount_pct: toNullableNumber(row.resulting_discount_pct),
 			raw: row,
 		}));
 		const linesByInvoice = new Map<string, ChangeInvoiceLineRow[]>();

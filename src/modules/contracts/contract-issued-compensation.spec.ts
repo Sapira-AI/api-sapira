@@ -182,7 +182,7 @@ describe('rebaja con fecha anterior a lo emitido · compensar en próximas factu
 				})),
 			}),
 			request(
-				{ type: 'item_change', items: [{ item_id: LICENCIA, quantity: 7, unit_price: 100 }], ...COMPENSATE },
+				{ type: 'item_change', items: [{ item_id: LICENCIA, quantity: 7, unit_price: 100, discount_value: 20 }], ...COMPENSATE },
 				{ effective_date: '2026-09-01' }
 			)
 		);

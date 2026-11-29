@@ -247,7 +247,12 @@ describe('renewal con precio nuevo (§9.3.4, S3-15: dos ítems explícitos)', ()
 			start_date: '2027-01-01',
 			end_date: '2027-12-31',
 			final_price: 2400,
+			// 29-11: el ajuste dice qué cambió (el precio de las 10 unidades) y con qué precio queda el producto.
+			adjustment_kind: 'price',
+			resulting_unit_price: 120,
+			resulting_discount_pct: 0,
 		});
+		expect(renewal.adjustment_kind ?? null).toBeNull();
 		expect(ops(plan, 'insert_scheduled_change')[0].row).toMatchObject({
 			contract_item_ref: LICENCIA,
 			trigger: 'on_renewal',
@@ -485,6 +490,8 @@ describe('item_change con frecuencia o plazo (§9.3.7, S3-15)', () => {
 			['RENEWAL', 24],
 			['UPSELL', 24],
 		]);
+		// 29-11: el ajuste del plazo nuevo queda marcado (cambia el precio de la unidad que ya había) con el precio resultante.
+		expect(inserted(plan)[1]).toMatchObject({ adjustment_kind: 'price', resulting_unit_price: 250, resulting_discount_pct: 0 });
 		expect(plan.event).toMatchObject({ type: 'UPSELL', subtype: 'RENEGOTIATION', amount_delta: 50 });
 		const issued = planChange(
 			context({
@@ -538,6 +545,8 @@ describe('ajustes pactados: reglas y materialización (§9.3.6, S1-18)', () => {
 		const plan = planChange(ctx, application.request, application.options);
 
 		expect(inserted(plan)[0]).toMatchObject({ categoria: 'UPSELL', start_date: '2026-12-01', unit_price: 5 });
+		// 29-11: un reajuste programado es un ajuste de precio; el producto queda en 105 sin descuento.
+		expect(inserted(plan)[0]).toMatchObject({ adjustment_kind: 'price', quantity: 10, resulting_unit_price: 105, resulting_discount_pct: 0 });
 		expect(ops(plan, 'update_scheduled_change')).toEqual([
 			{ kind: 'update_scheduled_change', id: 'pact-1', set: { status: 'applied', applied_value: 5 } },
 		]);
@@ -546,6 +555,29 @@ describe('ajustes pactados: reglas y materialización (§9.3.6, S1-18)', () => {
 			subtype: 'price_step',
 			metadata: expect.objectContaining({ scheduled_change_id: 'pact-1' }),
 		});
+	});
+
+	it('ítem con descuento %: el pedido lleva el unitario de lista y el descuento explícito (regla del pedido de item_change, 23-11)', () => {
+		const row = pact({ trigger: 'on_date', effective_date: '2026-12-01', next_effective_date: '2026-12-01' });
+		const discounted = itemRow({
+			discount_type: 'Porcentaje',
+			discount_value: 10,
+			monthly_price: 900,
+			billing_period_price: 900,
+			final_price: 10800,
+		});
+		const ctx = context({ items: [discounted, soporteRow()], scheduled_changes: [row] });
+		const application = pactApplication(ctx, row, {});
+
+		// 10 × 100 de lista con 10 % (mensual 900) + 5 % → 10 × 105 con el mismo 10 %: sube 45 al mes, no baja.
+		expect(application.request.change).toEqual({
+			type: 'item_change',
+			items: [{ item_id: LICENCIA, quantity: 10, unit_price: 105, discount_value: 10 }],
+		});
+		const plan = planChange(ctx, application.request, application.options);
+
+		expect(inserted(plan)[0]).toMatchObject({ categoria: 'UPSELL', quantity: 10, unit_price: 4.5 });
+		expect(plan.event).toMatchObject({ type: 'UPSELL', amount_delta: 45 });
 	});
 
 	it('every_n_months → hija applied y la madre avanza un intervalo; on_renewal → renewal; índice sin dato → blocker en el preview', () => {
