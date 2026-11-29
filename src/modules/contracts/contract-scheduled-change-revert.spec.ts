@@ -47,14 +47,19 @@ const revertRequest = request({ type: 'scheduled_change_revert' } as never, { ef
 const options = { revert: { scheduled_change_id: PACT, event_id: EVENT, item_ids: [ADJUSTMENT] } };
 
 /**
- * Contrato con el +5 % de Licencia ya aplicado desde octubre: el ítem de ajuste y sus líneas son los del plan real de aplicar el cambio.
- * `issuedOctober` deja la factura de octubre ya emitida (con la línea del ajuste dentro).
+ * Contrato con el +5 % de Licencia ya aplicado desde octubre **con línea propia**: el ítem de ajuste y sus líneas son los del plan real
+ * de aplicar el cambio pidiendo la línea aparte (`net_line: false`). Así quedaron los reajustes aplicados hasta el 29-11 (Aragón
+ * CTR-2026-108) y hay que poder revertirlos. `issuedOctober` deja la factura de octubre ya emitida (con la línea del ajuste dentro).
  */
 function applied(issuedOctober: Partial<ChangeInvoiceRow> | null = { status: 'Emitida', invoice_number: 'F-10' }): ChangeContext {
 	const row = pact();
 	const before = context({ scheduled_changes: [row] });
 	const application = pactApplication(before, row, {});
-	const plan = planChange(before, application.request, application.options);
+	const separate = {
+		...application.request,
+		change: { ...application.request.change, items: (application.request.change.items ?? []).map((item) => ({ ...item, net_line: false })) },
+	};
+	const plan = planChange(before, separate as typeof application.request, application.options);
 	const [inserted] = ops(plan, 'insert_item');
 	const [created] = ops(plan, 'create_invoices');
 	const adjustment: ChangeItemRow = itemRow({
@@ -106,7 +111,159 @@ function applied(issuedOctober: Partial<ChangeInvoiceRow> | null = { status: 'Em
 	});
 }
 
-describe('el fixture refleja lo que escribe el motor al aplicar el cambio', () => {
+/**
+ * El mismo +5 % aplicado como lo escribe el motor desde el 29-11: **sin línea propia**, la línea de Licencia de cada Por Emitir queda al
+ * valor nuevo (10 × 105) y el ítem de ajuste existe solo para el historial, el MRR y el devengo.
+ */
+function appliedMerged(issuedOctober: Partial<ChangeInvoiceRow> | null = null): ChangeContext {
+	const row = pact();
+	const before = context({ scheduled_changes: [row] });
+	const application = pactApplication(before, row, {});
+	const plan = planChange(before, application.request, application.options);
+	const [inserted] = ops(plan, 'insert_item');
+	const adjustment: ChangeItemRow = itemRow({
+		id: ADJUSTMENT,
+		categoria: 'UPSELL',
+		related_item_id: LICENCIA,
+		quantity: inserted.item.quantity,
+		unit_price: inserted.item.unit_price,
+		monthly_price: inserted.item.quantity * inserted.item.unit_price,
+		billing_period_price: inserted.item.quantity * inserted.item.unit_price,
+		start_date: inserted.item.start_date,
+		end_date: inserted.item.end_date,
+		term_months: inserted.item.term_months,
+		final_price: inserted.item.final_price,
+		price: inserted.item.price,
+		adjustment_kind: inserted.item.adjustment_kind,
+		resulting_unit_price: inserted.item.resulting_unit_price,
+		resulting_discount_pct: inserted.item.resulting_discount_pct,
+	});
+	const invoices = ['01', '02', '03', '04', '05', '06', '07', '08', '09', '10', '11', '12'].map((mm) => invoiceRow(mm));
+
+	for (const op of ops(plan, 'update_line')) {
+		const invoice = invoices.find((candidate) => candidate.id === op.invoice_id)!;
+		const line = invoice.lines.find((candidate) => candidate.id === op.line_id)!;
+
+		invoice.subtotal += op.values.subtotal - line.subtotal;
+		Object.assign(line, {
+			quantity: op.values.quantity,
+			unit_price: op.values.unit_price,
+			unit_price_invoice: op.values.unit_price,
+			subtotal: op.values.subtotal,
+			subtotal_invoice: op.values.subtotal,
+			tax_amount: op.values.tax_amount,
+			tax_amount_invoice: op.values.tax_amount,
+			total: op.values.total,
+			total_invoice: op.values.total,
+		});
+	}
+	if (issuedOctober) Object.assign(invoices.find((invoice) => invoice.id === 'inv-10')!, issuedOctober);
+
+	return context({
+		items: [itemRow(), soporteRow(), adjustment],
+		invoices,
+		scheduled_changes: [pact({ status: 'applied' })],
+		today: '2026-10-10',
+	});
+}
+
+describe('reajuste aplicado con línea única (desde el 29-11)', () => {
+	it('+5 % de Licencia desde octubre: una sola línea por factura, 10 × 105, y el ajuste queda marcado como de precio con el precio resultante', () => {
+		const ctx = appliedMerged();
+		const licencia = ctx.invoices.filter((invoice) => ['inv-10', 'inv-11', 'inv-12'].includes(invoice.id)).map((invoice) => invoice.lines);
+
+		expect(ctx.items.find((item) => item.id === ADJUSTMENT)).toMatchObject({
+			categoria: 'UPSELL',
+			quantity: 10,
+			unit_price: 5,
+			adjustment_kind: 'price',
+			resulting_unit_price: 105,
+		});
+		// Ninguna línea del ajuste: la del producto lleva el valor nuevo.
+		expect(licencia.flat().filter((line) => line.contract_item_id === ADJUSTMENT)).toEqual([]);
+		expect(
+			licencia.map((lines) =>
+				lines.filter((line) => line.contract_item_id === LICENCIA).map((line) => [line.quantity, line.unit_price, line.subtotal])
+			)
+		).toEqual([[[10, 105, 1050]], [[10, 105, 1050]], [[10, 105, 1050]]]);
+		expect(ctx.invoices.filter((invoice) => ['inv-10', 'inv-11', 'inv-12'].includes(invoice.id)).map((invoice) => invoice.subtotal)).toEqual([
+			1250, 1250, 1250,
+		]);
+	});
+
+	it('se revierte antes de que parta el período: las líneas del producto vuelven a 10 × 100 en la misma factura, el ajuste se borra y el MRR vuelve; sin NC', () => {
+		const before = { ...appliedMerged(), today: '2026-09-28' };
+		const plan = planChange(
+			before,
+			request({ type: 'scheduled_change_revert' } as never, { effective_date: '2026-09-28', reason: 'Se cargó por error' }),
+			options
+		);
+
+		expect(plan.preview.blockers).toEqual([]);
+		expect(ops(plan, 'credit_note')).toEqual([]);
+		expect(ops(plan, 'delete_reverted_item')).toEqual([{ kind: 'delete_reverted_item', item_id: ADJUSTMENT }]);
+		expect(
+			plan.preview.invoices.updated
+				.map((invoice) => [invoice.id, invoice.subtotal_before, invoice.subtotal_after])
+				.sort((a, b) => String(a[0]).localeCompare(String(b[0])))
+		).toEqual([
+			['inv-10', 1250, 1200],
+			['inv-11', 1250, 1200],
+			['inv-12', 1250, 1200],
+		]);
+		expect(plan.preview.invoices.created).toEqual([]);
+		expect(plan.preview.rsm?.mrr_delta).toBe(-50);
+	});
+
+	it('se revierte con el período ya empezado y sin emitir: lo que se cobra del período vuelve a 1.200 (la línea del producto se rehace con fecha de hoy)', () => {
+		const plan = planChange(appliedMerged(), revertRequest, options);
+		const october = plan.preview.invoices.updated.find((invoice) => invoice.id === 'inv-10')!;
+		const [rebuilt] = plan.preview.invoices.created;
+
+		expect(plan.preview.blockers).toEqual([]);
+		expect(ops(plan, 'credit_note')).toEqual([]);
+		expect(rebuilt).toMatchObject({ issue_date: '2026-10-10', billing_period_start: '2026-10-01', subtotal: 1000 });
+		expect(october.subtotal_after + rebuilt.subtotal).toBe(1200);
+		expect(plan.preview.rsm?.mrr_delta).toBe(-50);
+	});
+
+	it('forma mixta (un tramo con línea propia y los períodos siguientes con línea única): también se rehace todo el producto, no solo la línea propia', () => {
+		const ctx = appliedMerged();
+		const october = ctx.invoices.find((invoice) => invoice.id === 'inv-10')!;
+		const licencia = october.lines.find((line) => line.contract_item_id === LICENCIA)!;
+
+		// Octubre como quedaría con un tramo propio: la línea del producto al valor anterior y una línea del ajuste aparte.
+		Object.assign(licencia, { unit_price: 100, unit_price_invoice: 100, subtotal: 1000, subtotal_invoice: 1000 });
+		october.lines.push({
+			...licencia,
+			id: 'line-adj-inv-10',
+			contract_item_id: ADJUSTMENT,
+			quantity: 10,
+			unit_price: 5,
+			unit_price_invoice: 5,
+			subtotal: 50,
+			subtotal_invoice: 50,
+		});
+		const plan = planChange(
+			{ ...ctx, today: '2026-09-28' },
+			request({ type: 'scheduled_change_revert' } as never, { effective_date: '2026-09-28', reason: 'ok' }),
+			options
+		);
+
+		expect(plan.preview.blockers).toEqual([]);
+		expect(
+			plan.preview.invoices.updated
+				.map((invoice) => [invoice.id, invoice.subtotal_before, invoice.subtotal_after])
+				.sort((a, b) => String(a[0]).localeCompare(String(b[0])))
+		).toEqual([
+			['inv-10', 1250, 1200],
+			['inv-11', 1250, 1200],
+			['inv-12', 1250, 1200],
+		]);
+	});
+});
+
+describe('el fixture con línea propia refleja lo que escribía el motor hasta el 29-11', () => {
 	it('+5 % de Licencia desde octubre: ítem de ajuste 10 × 5 con una línea propia en octubre, noviembre y diciembre', () => {
 		const ctx = applied(null);
 		const lines = ctx.invoices.flatMap((invoice) => invoice.lines).filter((line) => line.contract_item_id === ADJUSTMENT);

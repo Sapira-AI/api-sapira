@@ -9,6 +9,7 @@ import {
 	type ChangeBlocker,
 	type ChangeContext,
 	type ChangeItemRow,
+	currentListPrice,
 	engineShape,
 	indexVariation,
 	isIssued,
@@ -149,9 +150,12 @@ export function pactApplication(ctx: ChangeContext, pact: ScheduledChangeRow, dt
 	const items = targets.map((item) => {
 		const group = buildItemGroups(ctx.items, itemDates[item.id]).find((row) => row.item_ids.includes(item.id));
 		const quantity = group?.quantity ?? toNumber(item.quantity);
-		const pct = item.discount_type === 'Porcentaje' ? toNumber(item.discount_value) : 0;
 		const mrr = group?.mrr ?? itemMonthly(item);
-		const unit = quantity > 0 && pct < 100 ? mrr / (quantity * (1 - pct / 100)) : toNumber(item.unit_price);
+		// La base del reajuste es el precio vigente del producto como dato (29-11, Aragón CTR-2026-108): el unitario del ítem o el que dejó
+		// el último ajuste de precio. MRR ÷ cantidad queda como último recurso (el MRR guardado va a 2 decimales: 6,34 ÷ 6 no es 1,056).
+		const vigente = currentListPrice(ctx.items, item, { quantity, mrr, item_ids: group?.item_ids ?? [item.id] }, itemDates[item.id]);
+		const pct = vigente.pct;
+		const unit = vigente.unit;
 		// Unitario de lista y descuento % del ítem, los dos explícitos (regla del pedido de `item_change`: con descuento, la API lo exige).
 		const ref: Record<string, unknown> = {
 			item_id: item.id,
