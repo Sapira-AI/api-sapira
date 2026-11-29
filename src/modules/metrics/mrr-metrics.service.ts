@@ -531,6 +531,8 @@ export class MrrMetricsService {
 			client_name: row.client_name ? String(row.client_name) : null,
 			segment: row.segment ? String(row.segment) : null,
 			market: row.market ? String(row.market) : null,
+			/** Para que el front nombre la compañía con su etiqueta (razón social + país si se repite en el holding). */
+			company_id: row.company_id ? String(row.company_id) : null,
 			company_name: row.company_name ? String(row.company_name) : null,
 			product: row.product_name ? String(row.product_name) : null,
 			end_date: row.end_date

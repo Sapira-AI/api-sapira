@@ -19,7 +19,8 @@
 - **Auth**: `Authorization: Bearer <token Supabase>` (`SupabaseAuthGuard`).
 - **Holding**: header `x-holding-id` obligatorio (`HoldingScopeGuard`): sin header → 400 `Falta el holding activo (header x-holding-id)`;
   holding al que no perteneces → 403 `No tienes acceso a este holding`. Ningún body ni query lleva `holding_id`.
-  Excepción: `GET /catalog/countries` (catálogo global, solo sesión).
+  Excepción: `GET /catalog/countries` (catálogo global, solo sesión). `GET /catalog/companies` sí exige el header, pero **ningún permiso**
+  de módulo (§7.1).
 - **Editar incluye Ver** (03-10): tener `EDIT_X` satisface `VIEW_X` en todos los módulos (guard y `PermissionsService.allows`).
 - **Recurso por id de otro holding** → **404** (no se confirma que exista).
 - **Permisos** (`@RequirePermission`, `src/guards/require-permission.guard.ts`): super admin pasa siempre; `ALL_PERMISSIONS` cubre todo
@@ -352,6 +353,15 @@ en `salesforce_product_mappings` (+1 si `products.salesforce_product_id`). Sin p
 ## 7. Países · `GET /catalog/countries`
 Solo sesión (sin `x-holding-id`). → `[{ "code": "CL", "name_es": "Chile", "name_en": "Chile" }]` (249 países ISO 3166-1 alfa-2, orden por
 `name_es`). Tabla `countries` (M7).
+
+### 7.1 Compañías del holding para nombrarlas · `GET /catalog/companies` (29-11)
+
+Sesión + `x-holding-id` (`HoldingScopeGuard`: 400 sin header, 403 si no perteneces al holding), **sin permiso de módulo**: el nombre de la
+compañía se ve en Contratos, Facturación, Ingresos y Métricas, y quien no tiene `VIEW_CONFIGURACION` también necesita distinguirlas.
+→ `[{ "id": "…", "legal_name": "SimpliRoute S.A.S", "country": "Argentina", "country_code": "AR" }]`, orden por razón social.
+`country` es `countries.name_es` por `country_code` (respaldo: `companies.country`). Solo lectura; no expone RUT, cuentas ni
+configuración (eso sigue en `GET /settings/companies`, con `VIEW_CONFIGURACION`). Lo usa `companyLabel` del front: razón social y, si
+se repite en el holding, el país entre paréntesis. Detalle: `docs/cambios/etiqueta-de-compania-29-11.md`.
 
 ## 8. Ronda 3 (03-10)
 

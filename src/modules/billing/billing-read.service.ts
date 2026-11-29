@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 
+import { companyLabeler, HOLDING_COMPANIES_SQL, mapCatalogCompany } from '@/core/utils/company-label';
 import { holdingTimezone } from '@/core/utils/holding-preferences';
 import { todayFor } from '@/modules/contracts/business-date';
 import { relatedDocumentsOf } from '@/modules/contracts/contract-360';
@@ -137,6 +138,16 @@ export class BillingReadService {
 	/** "Hoy" del holding en su zona horaria (`holding_settings.timezone`, ronda 4 de Configuración; default America/Santiago). */
 	async today(now = new Date(), holdingId?: string | null): Promise<string> {
 		return todayFor(await holdingTimezone(this.dataSource, holdingId), now);
+	}
+
+	/**
+	 * Nombre visible de cada compañía del holding (razón social y, si se repite en el holding, el país entre paréntesis) para lo que la
+	 * API arma ella misma, como el Excel de la exportación. La razón social guardada y la del documento tributario no cambian.
+	 */
+	async companyLabels(holdingId: string) {
+		const rows = (await this.dataSource.query(HOLDING_COMPANIES_SQL, [holdingId])) as Row[];
+
+		return companyLabeler(rows.map(mapCatalogCompany));
 	}
 
 	async systemCurrency(holdingId: string): Promise<string> {

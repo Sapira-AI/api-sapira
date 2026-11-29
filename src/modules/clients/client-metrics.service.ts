@@ -444,7 +444,7 @@ export class ClientMetricsService {
 					c.contract_end_date::text AS end_date,
 					CASE WHEN c.status = 'Activo' AND c.contract_end_date >= $3::date THEN c.contract_end_date - $3::date END AS days_to_end,
 					CASE WHEN c.status = 'Activo' AND c.contract_end_date < $3::date THEN $3::date - c.contract_end_date END AS days_since_end,
-					ce.id AS client_entity_id, ce.legal_name, co.legal_name AS company_name,
+					ce.id AS client_entity_id, ce.legal_name, c.company_id, co.legal_name AS company_name,
 					items.start_date::text AS start_date, COALESCE(items.items_count, 0) AS items_count,
 					COALESCE(rsm.mrr, 0) AS mrr, COALESCE(rsm.mrr_contract_ccy, 0) AS mrr_contract_ccy
 				FROM contracts c
@@ -494,6 +494,7 @@ export class ClientMetricsService {
 				client_name: (row.client_name as string) ?? null,
 				client_entity_id: (row.client_entity_id as string) ?? null,
 				legal_name: (row.legal_name as string) ?? null,
+				company_id: (row.company_id as string) ?? null,
 				company_name: (row.company_name as string) ?? null,
 				start_date: (row.start_date as string) ?? null,
 				end_date: (row.end_date as string) ?? null,
