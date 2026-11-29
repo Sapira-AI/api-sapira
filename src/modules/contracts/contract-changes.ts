@@ -5596,6 +5596,55 @@ export function planItemChange(ctx: ChangeContext, req: ContractChangeRequestDto
 				'possible_duplicate',
 				`Ya existe un ${delta.categoria} de "${item.product_name}" que parte el ${start}: revisa que no sea un duplicado`
 			);
+		// Valor del ajuste (lo que suma al valor total del contrato): la diferencia entre el producto al valor nuevo y al vigente, **sin
+		// redondear el mensual**. Desde el ΔMRR a 2 decimales no cuadraba con las facturas cuando el unitario tiene más decimales (Aragón:
+		// 6 × 1,056 = 6,336 se guarda como 6,34; ΔMRR 0,92 × 12 = 11,04, y la factura sube 87,12 − 76,03 = 11,09).
+		const vigente = currentListPrice(ctx.items, item, { quantity: group.quantity, mrr: group.mrr, item_ids: group.item_ids }, start);
+		const monthlyCurrentExact = vigente.explicit ? (group.quantity ?? num(item.quantity)) * vigente.unit * (1 - vigente.pct / 100) : group.mrr;
+		const monthlyNewExact = pricedSpec ? delta.monthly_new : num(ref.quantity) * unitNew * (1 - pct / 100);
+		const valueMonthly = monthlyNewExact - monthlyCurrentExact;
+
+		// Facturas: línea neta (obligatoria en downsell, opcional en upsell, S3-14) o línea propia del delta (upsell). Con consumo registrado
+		// en alguna Por Emitir del ítem la línea es neta: la cantidad consumida se conserva y se tarifa al precio nuevo (nunca la base).
+		const inScope = (line: ChangeInvoiceLineRow) =>
+			Boolean(line.contract_item_id && groupIds.has(line.contract_item_id) && (line.billing_period_start ?? '') >= start);
+		const withConsumption = ctx.invoices
+			.filter(isEditablePending)
+			.some((invoice) => !isPartialBilled(invoice) && invoice.lines.some((line) => inScope(line) && isConsumptionLine(line)));
+		// Con modelo de precio la línea siempre es neta: las filas del ítem se re-tarifan con el motor (nunca una línea estándar del delta).
+		const netLine = delta.categoria === 'DOWNSELL' || ref.net_line === true || withConsumption || Boolean(pricedSpec);
+
+		if (withConsumption && delta.categoria !== 'DOWNSELL' && ref.net_line !== true)
+			p.warn(
+				'consumption_net_line',
+				`"${item.product_name}" tiene consumo registrado en facturas por emitir: el cambio se aplica como línea neta al precio nuevo`
+			);
+		// Línea única (Domi 23-11 CTR-2026-223 para la cantidad; 29-11 Aragón CTR-2026-108 para el precio): todo aumento sobre un producto
+		// del contrato —cantidad, precio o los dos; a mano, desde cotización, programado o en lote— **actualiza la línea del producto**
+		// en las Por Emitir (44 → 45; 6 × 12,672 → 6 × 14,52). No entra una línea aparte por la diferencia. Solo los días que no caben en
+		// una línea que se pueda reescribir (el resto de un período ya emitido o ya empezado) van como línea propia prorrateada, como
+		// siempre. `net_line: false` en el pedido pide la línea aparte a propósito.
+		const candidate = netLine || ref.net_line === false ? null : quantityUpsellMerge(ctx, item, groupIds, start, frontier, itemAnchor);
+		// Multimoneda con tramo previo: la línea propia del tramo se suma a una Por Emitir que valoriza por línea; va como antes.
+		const merge = candidate && !(candidate.head_end && p.multicurrency) ? candidate : null;
+		// Como el motor de facturas: cantidad × unitario × (1 − descuento) × meses, redondeado una vez. Desde el mensual a 2 decimales
+		// (6 × 1,056 = 6,34) la línea no calzaba con cantidad × unitario (76,08 contra 76,03).
+		const mergedSubtotal = (base: ChangeInvoiceLineRow) =>
+			round2(num(ref.quantity) * unitNew * (1 - pct / 100) * monthsBetween(base.billing_period_start!, base.billing_period_end!, itemAnchor));
+		const headValue = merge?.head_end ? round2(valueMonthly * monthsBetween(start, merge.head_end, itemAnchor)) : 0;
+		// Valor del ajuste. Con línea única es **lo que suben las facturas**: el tramo previo más, por cada Por Emitir, la línea nueva menos lo
+		// que llevaba el producto. Así el valor total del contrato y sus facturas se mueven lo mismo, al centavo. En el resto, el exacto.
+		const adjustmentValue = merge
+			? round2(
+					headValue +
+						merge.rows.reduce(
+							(sum, row) =>
+								sum + mergedSubtotal(row.base) - row.base.subtotal - row.others.reduce((total, line) => total + line.subtotal, 0),
+							0
+						)
+				)
+			: round2(valueMonthly * coveredMonths);
+
 		categories.add(delta.categoria);
 		subtypes.add(bothAxes ? 'RENEGOTIATION' : delta.quantity_delta !== 0 ? 'quantity' : 'price');
 		mrrDelta += p.toContract(delta.mrr_delta, item.currency, item.start_date ?? start);
@@ -5614,8 +5663,8 @@ export function planItemChange(ctx: ChangeContext, req: ContractChangeRequestDto
 			price_entry_mode: 'monthly',
 			discount_type: null,
 			discount_value: 0,
-			price: round2(delta.mrr_delta * coveredMonths),
-			final_price: round2(delta.mrr_delta * coveredMonths),
+			price: adjustmentValue,
+			final_price: adjustmentValue,
 			currency: item.currency ?? ctx.contract.contract_currency,
 			billing_frequency: item.billing_frequency ?? 'Mensual',
 			billing_method: item.billing_method ?? 'Anticipado',
@@ -5636,21 +5685,6 @@ export function planItemChange(ctx: ChangeContext, req: ContractChangeRequestDto
 		};
 
 		p.insertItem(newItem);
-		// Facturas: línea neta (obligatoria en downsell, opcional en upsell, S3-14) o línea propia del delta (upsell). Con consumo registrado
-		// en alguna Por Emitir del ítem la línea es neta: la cantidad consumida se conserva y se tarifa al precio nuevo (nunca la base).
-		const inScope = (line: ChangeInvoiceLineRow) =>
-			Boolean(line.contract_item_id && groupIds.has(line.contract_item_id) && (line.billing_period_start ?? '') >= start);
-		const withConsumption = ctx.invoices
-			.filter(isEditablePending)
-			.some((invoice) => !isPartialBilled(invoice) && invoice.lines.some((line) => inScope(line) && isConsumptionLine(line)));
-		// Con modelo de precio la línea siempre es neta: las filas del ítem se re-tarifan con el motor (nunca una línea estándar del delta).
-		const netLine = delta.categoria === 'DOWNSELL' || ref.net_line === true || withConsumption || Boolean(pricedSpec);
-
-		if (withConsumption && delta.categoria !== 'DOWNSELL' && ref.net_line !== true)
-			p.warn(
-				'consumption_net_line',
-				`"${item.product_name}" tiene consumo registrado en facturas por emitir: el cambio se aplica como línea neta al precio nuevo`
-			);
 		if (netLine) {
 			// Downsell prorrateado (28-10): la Por Emitir que cubre la fecha efectiva queda en dos tramos. El actual (inicio del período →
 			// efectiva−1) conserva la línea base al valor vigente del grupo en proporción a sus días; el nuevo (efectiva → fin del período) entra
@@ -5849,35 +5883,22 @@ export function planItemChange(ctx: ChangeContext, req: ContractChangeRequestDto
 				}
 			}
 		} else {
-			// Línea única (Domi 23-11 CTR-2026-223 para la cantidad; 29-11 Aragón CTR-2026-108 para el precio): todo aumento sobre un producto
-			// del contrato —cantidad, precio o los dos; a mano, desde cotización, programado o en lote— **actualiza la línea del producto**
-			// en las Por Emitir (44 → 45; 6 × 12,672 → 6 × 14,52). No entra una línea aparte por la diferencia. Solo los días que no caben en
-			// una línea que se pueda reescribir (el resto de un período ya emitido o ya empezado) van como línea propia prorrateada, como
-			// siempre. `net_line: false` en el pedido pide la línea aparte a propósito.
-			const candidate = ref.net_line === false ? null : quantityUpsellMerge(ctx, item, groupIds, start, frontier, itemAnchor);
-			// Multimoneda con tramo previo: la línea propia del tramo se suma a una Por Emitir que valoriza por línea; va como antes.
-			const merge = candidate && !(candidate.head_end && p.multicurrency) ? candidate : null;
-
 			if (!merge) newItems.push(newItem);
 			else {
 				if (merge.head_end) {
-					const headMonths = monthsBetween(start, merge.head_end, itemAnchor);
-
 					// Tramo previo a las líneas actualizadas: solo él se genera como línea propia (próximo ciclo o "Cobrar ahora").
 					newItems.push({
 						...newItem,
 						end_date: merge.head_end,
 						term_months: monthsCeil(start, merge.head_end),
-						price: round2(delta.mrr_delta * headMonths),
-						final_price: round2(delta.mrr_delta * headMonths),
+						price: headValue,
+						final_price: headValue,
 					});
 				}
 				for (const { invoice, base, others } of merge.rows) {
 					for (const line of others) p.deleteLine(invoice, line);
 					const months = monthsBetween(base.billing_period_start!, base.billing_period_end!, itemAnchor);
-					// Como el motor de facturas: cantidad × unitario × (1 − descuento) × meses, redondeado una vez. Desde el mensual a 2 decimales
-					// (6 × 1,056 = 6,34) la línea no calzaba con cantidad × unitario (76,08 contra 76,03).
-					const subtotal = round2(num(ref.quantity) * unitNew * (1 - pct / 100) * months);
+					const subtotal = mergedSubtotal(base);
 					const tax = round2((subtotal * invoice.tax_rate) / 100);
 					const before = base.subtotal;
 

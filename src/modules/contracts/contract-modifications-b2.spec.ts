@@ -1161,6 +1161,47 @@ describe('reajuste programado: base del % y línea única (soporte SimpliRoute 2
 		expect(plan.preview.items.groups_after.find((group) => group.product_name === 'PATHFINDER+')).toMatchObject({ quantity: 6, mrr: 7.26 });
 	});
 
+	it('el valor del ajuste es lo que suben las facturas (no el ΔMRR redondeado × meses): contrato y facturas se mueven lo mismo', () => {
+		// Como las deja el motor: 6 × 1,056 = 6,336 se factura 6,34 al mes y la última cuota absorbe el residuo (76,03 − 11 × 6,34 = 6,29).
+		const engineShaped = invoices().map((invoice) =>
+			invoice.id === 'inv-12'
+				? {
+						...invoice,
+						subtotal: 206.29,
+						lines: invoice.lines.map((line) =>
+							line.contract_item_id === LICENCIA ? { ...line, subtotal: 6.29, subtotal_invoice: 6.29 } : line
+						),
+					}
+				: invoice
+		);
+		const row = onDate({ effective_date: '2026-10-01', next_effective_date: '2026-10-01' });
+		const ctx = context({ items: [aragon(), soporteRow()], invoices: engineShaped, scheduled_changes: [row] });
+		const application = pactApplication(ctx, row, {});
+		const plan = planChange(ctx, application.request, application.options);
+		const [adjustment] = inserted(plan);
+		const lines = ops(plan, 'update_line').map((op) => [op.invoice_id, op.values.subtotal]);
+
+		// Oct, nov y dic pasan a 6 × 1,21 = 7,26: suben 0,92 + 0,92 + 0,97 = 2,81. Con ΔMRR × meses el ajuste valía 2,76 y el contrato quedaba
+		// 0,05 bajo sus facturas (en Aragón, anual: 11,04 contra los 11,09 que subió la factura).
+		expect(lines).toEqual([
+			['inv-10', 7.26],
+			['inv-11', 7.26],
+			['inv-12', 7.26],
+		]);
+		expect(adjustment).toMatchObject({
+			categoria: 'UPSELL',
+			quantity: 6,
+			unit_price: 0.153333,
+			start_date: '2026-10-01',
+			price: 2.81,
+			final_price: 2.81,
+		});
+		// Valor del producto (76,03 + 2,81) = lo que suman sus facturas (9 × 6,34 + 3 × 7,26).
+		expect(Math.round((76.03 + Number(adjustment.final_price)) * 100) / 100).toBe(Math.round((9 * 6.34 + 3 * 7.26) * 100) / 100);
+		// El MRR no cambia de criterio: mensual nuevo redondeado menos el vigente.
+		expect(plan.event).toMatchObject({ amount_delta: 0.92 });
+	});
+
 	it.each([
 		['unit_2', 1.21],
 		['unit_0', 1],

@@ -185,6 +185,10 @@ Leon, §3.1), `manual_edit_overwritten` (la operación pisaría una edición man
   chip **"Desvío"** en tabla y vista rápida desde el último ajuste; las PE que se desvían **sin motivo** (heredadas de ediciones en Odoo o
   cuadres manuales) se listan con `GET …/invoices/deviations` y se completan con `POST …/deviation`. Consumos, modificaciones y plantillas no
   pisan líneas `manual` (aviso `manual_edit_kept`). Aplica igual en Editar borrador y en Reorganizar (§3.5).
+  **Dos miradas por período (29-11):** ítem por ítem y **por producto** (el ítem base con sus ajustes, `DeviationPlan.roots`). La PE calza si
+  calza en cualquiera: con la línea única de un aumento o la línea neta de una rebaja el ajuste no tiene línea propia y su valor va en la
+  línea del producto. La mirada por producto solo quita avisos; si ninguna calza se informa la de menor diferencia. Por producto se aceptan
+  N − 1 centavos de redondeo (N ítems). Detalle: [`cambios/conciliador-por-producto-y-valor-del-ajuste-29-11.md`](../cambios/conciliador-por-producto-y-valor-del-ajuste-29-11.md).
 - **Receptor**: cambiar `client_entity_id` (misma regla de junction de `invoice_reassign_entity`) **re-deriva** RUT, tipo de documento
   sugerido por país, `export_type` e IVA (cierra S4b "no actualiza RUT, IVA, export ni serie") con aviso `document_type_review`.
 - **Preview**: antes/después por línea, totales en ambas monedas, desvío por ítem con el motivo a completar. **Evento** `INVOICE_EDITED`
