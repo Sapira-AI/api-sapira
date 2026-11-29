@@ -331,7 +331,7 @@
  "invoice_adjustments": {
   "name": "public.invoice_adjustments",
   "rls_enabled": true,
-  "rows": 12,
+  "rows": 15,
   "columns": [
    {
     "name": "id",
@@ -831,7 +831,7 @@
  "invoice_items": {
   "name": "public.invoice_items",
   "rls_enabled": true,
-  "rows": 12438,
+  "rows": 12898,
   "columns": [
    {
     "name": "id",
@@ -1357,7 +1357,7 @@
  "invoice_payments": {
   "name": "public.invoice_payments",
   "rls_enabled": true,
-  "rows": 243,
+  "rows": 300,
   "columns": [
    {
     "name": "id",
@@ -1661,7 +1661,7 @@
  "invoice_references": {
   "name": "public.invoice_references",
   "rls_enabled": true,
-  "rows": 368,
+  "rows": 439,
   "columns": [
    {
     "name": "id",
@@ -2048,7 +2048,7 @@
  "invoices": {
   "name": "public.invoices",
   "rls_enabled": true,
-  "rows": 10387,
+  "rows": 10629,
   "columns": [
    {
     "name": "id",

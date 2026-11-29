@@ -2,7 +2,7 @@
  "revenue_schedule_monthly": {
   "name": "public.revenue_schedule_monthly",
   "rls_enabled": true,
-  "rows": 21768,
+  "rows": 27226,
   "columns": [
    {
     "name": "id",
@@ -1256,7 +1256,7 @@
  "budgets": {
   "name": "public.budgets",
   "rls_enabled": true,
-  "rows": 0,
+  "rows": 1,
   "columns": [
    {
     "name": "id",
@@ -1417,7 +1417,7 @@
  "budget_lines": {
   "name": "public.budget_lines",
   "rls_enabled": true,
-  "rows": 0,
+  "rows": 94,
   "columns": [
    {
     "name": "id",

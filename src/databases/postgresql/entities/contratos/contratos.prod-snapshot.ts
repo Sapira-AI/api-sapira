@@ -1,5 +1,5 @@
 /**
- * Snapshot de prod (`hklompkypzqtglprfobu`, schema public) tomado el 2026-11-13 vía MCP de Supabase (`list_tables verbose` + `execute_sql` de solo lectura sobre pg_catalog).
+ * Snapshot de prod (`hklompkypzqtglprfobu`, schema public) tomado el 2026-11-29 vía MCP de Supabase (`list_tables verbose` + `execute_sql` de solo lectura sobre pg_catalog).
  * Solo las tablas espejadas (sin entity previa). Generado por scripts/espejo/generate-espejo.py — el spec compara la metadata TypeORM contra él sin conectarse.
  */
 export interface ProdTableSnapshot {
@@ -56,6 +56,9 @@ export const CONTRATOS_PROD_SNAPSHOT: Record<string, ProdTableSnapshot> = {
 			renewal_base_unit_price: true,
 			price_id: true,
 			billing_anchor_day: true,
+			adjustment_kind: true,
+			resulting_unit_price: true,
+			resulting_discount_pct: true,
 		},
 		primary: ['id'],
 		foreignKeys: {
@@ -95,11 +98,13 @@ export const CONTRATOS_PROD_SNAPSHOT: Record<string, ProdTableSnapshot> = {
 		uniques: {},
 		checks: [
 			'chk_contract_items_price_entry_mode',
+			'contract_items_adjustment_kind_check',
 			'contract_items_billing_anchor_day_check',
 			'contract_items_billing_frequency_check',
 			'contract_items_billing_method_check',
 			'contract_items_categoria_check',
 			'contract_items_discount_type_check',
+			'contract_items_resulting_discount_pct_check',
 		],
 		indexes: {
 			idx_contract_items_auto_renew_end_date: {

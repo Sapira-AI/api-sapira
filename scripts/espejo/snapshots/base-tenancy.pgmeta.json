@@ -1074,7 +1074,7 @@
  "user_holdings": {
   "name": "public.user_holdings",
   "rls_enabled": true,
-  "rows": 41,
+  "rows": 42,
   "columns": [
    {
     "name": "user_id",
