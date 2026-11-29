@@ -96,6 +96,7 @@ const CONTRACT_SQL = `SELECT c.id, c.contract_number, c.client_id, c.document_ty
 const ITEMS_SQL = `SELECT ci.id, ci.product_id, ci.product_name, ci.account, ci.unit_of_measure, ci.quantity, ci.unit_price, ci.annual_unit_price,
 		ci.discount_type, ci.discount_value, ci.final_price, ci.billing_frequency, ci.billing_method,
 		ci.start_date::text AS start_date, ci.end_date::text AS end_date, ci.churn_date::text AS churn_date, ci.term_months, ci.is_recurring,
+		ci.categoria, ci.related_item_id,
 		p.owner AS price_owner, ${PRICE_COLUMNS},
 		(SELECT COALESCE(jsonb_agg(jsonb_build_object(
 				'period_start', e.period_start, 'quantity', e.quantity, 'amount_override', e.amount_override, 'unit_price', e.unit_price,
@@ -1267,7 +1268,24 @@ export class ContractInvoiceEditService {
 			others.set(key, round2((others.get(key) ?? 0) + toNumber(row.subtotal_contract_currency)));
 		}
 
-		return { expected, known_items: knownItems, others, product_names: productNames };
+		// Producto de cada ítem: un ajuste (UPSELL, DOWNSELL o espejo de baja con ítem relacionado) se concilia junto a su ítem base.
+		const byId = new Map(data.items.map((row) => [String(row.id), row]));
+		const roots = new Map<string, string>();
+
+		for (const row of data.items) {
+			let current = row;
+
+			for (let depth = 0; depth < 20; depth += 1) {
+				const parentId = ['UPSELL', 'DOWNSELL', 'CHURN'].includes(toText(current.categoria) ?? '') ? toText(current.related_item_id) : null;
+				const parent = parentId ? byId.get(parentId) : undefined;
+
+				if (!parent || parent === row) break;
+				current = parent;
+			}
+			roots.set(String(row.id), String(current.id));
+		}
+
+		return { expected, known_items: knownItems, others, product_names: productNames, roots };
 	}
 
 	issuedPeriods(rows: Row[]): IssuedPeriod[] {

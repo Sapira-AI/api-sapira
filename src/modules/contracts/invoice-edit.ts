@@ -241,6 +241,12 @@ export interface DeviationPlan {
 	others: Map<string, number>;
 	/** Nombre del producto por ítem. */
 	product_names: Map<string, string | null>;
+	/**
+	 * Ítem → ítem raíz de su producto (un ajuste —UPSELL, DOWNSELL o espejo de baja— cuelga de su ítem base). El conciliador compara por
+	 * **producto y período**, no ítem por ítem: desde la línea única (29-11) un ajuste no tiene línea propia y su valor va en la línea del
+	 * producto. Sin este mapa (lectores que no lo arman), cada ítem es su propia raíz, como antes.
+	 */
+	roots?: Map<string, string>;
 }
 
 export interface EditContext {
@@ -843,9 +849,15 @@ export function recomposeItemRows(
 export const deviationKey = (itemId: string, periodStart: string) => `${itemId}|${periodStart}`;
 
 /**
- * Conciliador (spec §3.4, reemplaza el validador "no empeorar"): por ítem y período compara las LÍNEAS de la factura contra lo que el
- * plan espera (motor con los ítems vigentes y los consumos) menos lo que ya llevan otras facturas vigentes del contrato. Nunca bloquea:
- * informa `has_deviation`, `by_item`, si ya se desviaba antes (`inherited`) y si esta edición lo introduce o cambia (`changed`).
+ * Conciliador (spec §3.4, reemplaza el validador "no empeorar"): compara las LÍNEAS de la factura contra lo que el plan espera (motor con
+ * los ítems vigentes y los consumos) menos lo que ya llevan otras facturas vigentes del contrato. Nunca bloquea: informa `has_deviation`,
+ * `by_item`, si ya se desviaba antes (`inherited`) y si esta edición lo introduce o cambia (`changed`).
+ *
+ * Dos miradas por período (29-11, Aragón CTR-2026-108): **ítem por ítem** (la de siempre) y **por producto** (el ítem base con sus
+ * ajustes, `plan.roots`). La factura calza si calza en cualquiera de las dos: desde la línea única un ajuste no tiene línea propia y su
+ * valor va en la línea del producto (87,12 contra 76,03 del ítem base marcaba +11,09), y lo mismo pasa con la línea neta de una rebaja.
+ * La mirada por producto solo quita avisos: si ítem por ítem calza, no se informa nada (datos antiguos con espejos de baja que el plan
+ * no factura). Si no calza en ninguna, se informa la que deja la diferencia más chica.
  */
 export function reconcileDeviation(
 	plan: DeviationPlan,
@@ -853,45 +865,131 @@ export function reconcileDeviation(
 	after: Array<Pick<LineState, 'contract_item_id' | 'billing_period_start' | 'billing_period_end' | 'subtotal_contract_currency'>>,
 	currency: string | null = null
 ): DeviationView {
-	const keys = new Map<string, { item: string; start: string; end: string | null }>();
-	const sum = (lines: typeof before) => {
-		const totals = new Map<string, number>();
+	type Entry = { item: string; start: string; end: string | null; actual: number; present: boolean };
+	type Row = DeviationByItem & { present: boolean };
+	const rootOf = (itemId: string) => plan.roots?.get(itemId) ?? itemId;
+	const splitKey = (key: string) => [key.slice(0, key.lastIndexOf('|')), key.slice(key.lastIndexOf('|') + 1)] as const;
+	// Plan por producto (ítem raíz) y período: lo esperado, lo que llevan otras facturas y cuántos ítems suma.
+	const expectedByRoot = new Map<string, number>();
+	const othersByRoot = new Map<string, number>();
+	const itemsByRoot = new Map<string, number>();
+
+	if (plan.roots) {
+		for (const [key, value] of plan.expected) {
+			const [item, start] = splitKey(key);
+			const rootKey = deviationKey(rootOf(item), start);
+
+			expectedByRoot.set(rootKey, (expectedByRoot.get(rootKey) ?? 0) + value);
+			itemsByRoot.set(rootKey, (itemsByRoot.get(rootKey) ?? 0) + 1);
+		}
+		for (const [key, value] of plan.others) {
+			const [item, start] = splitKey(key);
+			const rootKey = deviationKey(rootOf(item), start);
+
+			othersByRoot.set(rootKey, (othersByRoot.get(rootKey) ?? 0) + value);
+		}
+	}
+	const totalsOf = (lines: typeof before) => {
+		const totals = new Map<string, Entry>();
 
 		for (const line of lines) {
 			if (!line.contract_item_id || !line.billing_period_start || !plan.known_items.has(line.contract_item_id)) continue;
 			const key = deviationKey(line.contract_item_id, line.billing_period_start);
+			const entry = totals.get(key) ?? {
+				item: line.contract_item_id,
+				start: line.billing_period_start,
+				end: line.billing_period_end,
+				actual: 0,
+				present: true,
+			};
 
-			if (!keys.has(key)) keys.set(key, { item: line.contract_item_id, start: line.billing_period_start, end: line.billing_period_end });
-			totals.set(key, (totals.get(key) ?? 0) + line.subtotal_contract_currency);
+			entry.actual += line.subtotal_contract_currency;
+			totals.set(key, entry);
 		}
 
 		return totals;
 	};
-	const beforeTotals = sum(before);
-	const afterTotals = sum(after);
+	const beforeTotals = totalsOf(before);
+	const afterTotals = totalsOf(after);
+
+	// Una línea del plan que la edición quita cuenta como cambio (queda en 0 contra lo esperado), aunque no se liste.
+	for (const [key, entry] of beforeTotals) if (!afterTotals.has(key)) afterTotals.set(key, { ...entry, actual: 0, present: false });
+	/** Filas que se desvían, por `ítem|período` (o `ítem raíz|período` si se informa por producto). */
+	const evaluate = (totals: Map<string, Entry>) => {
+		const groups = new Map<string, Entry[]>();
+		const rows = new Map<string, Row>();
+
+		for (const entry of totals.values()) {
+			const rootKey = deviationKey(rootOf(entry.item), entry.start);
+
+			groups.set(rootKey, [...(groups.get(rootKey) ?? []), entry]);
+		}
+		for (const [rootKey, entries] of groups) {
+			const itemRows = entries
+				.map((entry): Row => {
+					const key = deviationKey(entry.item, entry.start);
+					const expected = round2((plan.expected.get(key) ?? 0) - (plan.others.get(key) ?? 0));
+					const actual = round2(entry.actual);
+
+					return {
+						contract_item_id: entry.item,
+						product_name: plan.product_names.get(entry.item) ?? null,
+						period_start: entry.start,
+						period_end: entry.end,
+						expected,
+						actual,
+						diff: round2(actual - expected),
+						present: entry.present,
+					};
+				})
+				.filter((row) => Math.abs(row.diff) >= DEVIATION_TOLERANCE);
+
+			if (!itemRows.length) continue;
+			if (plan.roots) {
+				const root = rootOf(entries[0].item);
+				const expected = round2((expectedByRoot.get(rootKey) ?? 0) - (othersByRoot.get(rootKey) ?? 0));
+				const actual = round2(entries.reduce((sum, entry) => sum + entry.actual, 0));
+				const diff = round2(actual - expected);
+				// El plan redondea cada ítem por separado y la línea del producto redondea una vez: con N ítems la diferencia de redondeo puede
+				// llegar a N − 1 centavos, y eso no es un desvío.
+				const tolerance = DEVIATION_TOLERANCE * Math.max(1, itemsByRoot.get(rootKey) ?? 1) - 1e-9;
+
+				if (Math.abs(diff) < tolerance) continue;
+				if (Math.abs(diff) < itemRows.reduce((sum, row) => sum + Math.abs(row.diff), 0) - 1e-9) {
+					rows.set(rootKey, {
+						contract_item_id: root,
+						product_name: plan.product_names.get(root) ?? null,
+						period_start: entries[0].start,
+						period_end: entries.find((entry) => entry.item === root)?.end ?? entries[0].end,
+						expected,
+						actual,
+						diff,
+						present: entries.some((entry) => entry.present),
+					});
+					continue;
+				}
+			}
+			for (const row of itemRows) rows.set(deviationKey(row.contract_item_id, row.period_start), row);
+		}
+
+		return rows;
+	};
+	const beforeRows = evaluate(beforeTotals);
+	const afterRows = evaluate(afterTotals);
 	const byItem: DeviationByItem[] = [];
-	let inherited = false;
 	let changed = false;
 
-	for (const [key, info] of [...keys.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-		const expected = round2((plan.expected.get(key) ?? 0) - (plan.others.get(key) ?? 0));
-		const actualBefore = round2(beforeTotals.get(key) ?? 0);
-		const actualAfter = round2(afterTotals.get(key) ?? 0);
-		const diffBefore = round2(actualBefore - expected);
-		const diffAfter = round2(actualAfter - expected);
-
-		if (Math.abs(diffBefore) >= DEVIATION_TOLERANCE && beforeTotals.has(key)) inherited = true;
-		if (Math.abs(diffAfter - (beforeTotals.has(key) ? diffBefore : 0)) >= DEVIATION_TOLERANCE && Math.abs(diffAfter) >= DEVIATION_TOLERANCE)
-			changed = true;
-		if (!afterTotals.has(key) || Math.abs(diffAfter) < DEVIATION_TOLERANCE) continue;
+	for (const [key, row] of [...afterRows.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+		if (Math.abs(row.diff - (beforeRows.get(key)?.diff ?? 0)) >= DEVIATION_TOLERANCE) changed = true;
+		if (!row.present) continue;
 		byItem.push({
-			contract_item_id: info.item,
-			product_name: plan.product_names.get(info.item) ?? null,
-			period_start: info.start,
-			period_end: info.end,
-			expected,
-			actual: actualAfter,
-			diff: diffAfter,
+			contract_item_id: row.contract_item_id,
+			product_name: row.product_name,
+			period_start: row.period_start,
+			period_end: row.period_end,
+			expected: row.expected,
+			actual: row.actual,
+			diff: row.diff,
 		});
 	}
 
@@ -899,7 +997,7 @@ export function reconcileDeviation(
 		has_deviation: byItem.length > 0,
 		total_diff: round2(byItem.reduce((total, row) => total + row.diff, 0)),
 		by_item: byItem,
-		inherited,
+		inherited: beforeRows.size > 0,
 		changed,
 		currency,
 	};
