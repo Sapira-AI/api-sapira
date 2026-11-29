@@ -13,6 +13,7 @@ import { ProductsController } from '@/modules/products/products.controller';
 import { ProductsService } from '@/modules/products/products.service';
 
 import { AccountingPeriodsService } from './accounting-periods.service';
+import { CompaniesCatalogController } from './companies-catalog.controller';
 import { CompanyLegalDocumentsService } from './company-legal-documents.service';
 import { CountriesController } from './countries.controller';
 import { SettingsAccessController } from './settings-access.controller';
@@ -87,6 +88,14 @@ describe('Configuración · HTTP (tenancy, permisos, validación)', () => {
 	const dataSource = {
 		query: jest.fn(async (sql: string, params: unknown[] = []) => {
 			if (sql.includes('FROM countries')) return [{ code: 'CL', name_es: 'Chile', name_en: 'Chile' }];
+			if (sql.includes('FROM companies c')) {
+				return params[0] === HOLDING
+					? [
+							{ id: 'co-ar', legal_name: 'SimpliRoute S.A.S', country: 'Argentina', country_code: 'AR' },
+							{ id: 'co-uy', legal_name: 'SimpliRoute S.A.S', country: 'Uruguay', country_code: 'UY' },
+						]
+					: [];
+			}
 			const user = USERS[String(params[0])];
 
 			if (!user || params[1] !== HOLDING) return [];
@@ -113,6 +122,7 @@ describe('Configuración · HTTP (tenancy, permisos, validación)', () => {
 				SettingsCompaniesController,
 				SettingsAccessController,
 				CountriesController,
+				CompaniesCatalogController,
 				ProductsController,
 				SettingsTaxDocumentsController,
 				SettingsCommunicationsController,
@@ -208,6 +218,18 @@ describe('Configuración · HTTP (tenancy, permisos, validación)', () => {
 			const res = await get('/catalog/countries', 'nobody', null).expect(200);
 
 			expect(res.body).toEqual([{ code: 'CL', name_es: 'Chile', name_en: 'Chile' }]);
+		});
+
+		it('compañías del holding para etiquetar: sesión y holding, sin permiso de módulo', async () => {
+			await get('/catalog/companies', 'nobody', null).expect(400);
+			await get('/catalog/companies', 'nobody', OTHER_HOLDING).expect(403);
+			const res = await get('/catalog/companies', 'nobody').expect(200);
+
+			expect(res.body).toEqual([
+				{ id: 'co-ar', legal_name: 'SimpliRoute S.A.S', country: 'Argentina', country_code: 'AR' },
+				{ id: 'co-uy', legal_name: 'SimpliRoute S.A.S', country: 'Uruguay', country_code: 'UY' },
+			]);
+			expect(dataSource.query).toHaveBeenCalledWith(expect.stringContaining('FROM companies c'), [HOLDING]);
 		});
 	});
 

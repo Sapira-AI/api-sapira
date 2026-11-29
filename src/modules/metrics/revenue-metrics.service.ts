@@ -503,7 +503,7 @@ export class RevenueMetricsService {
 					COALESCE(r.contract_id, r.subscription_id)::text AS contract_id, c.contract_number,
 					CASE WHEN r.contract_id IS NOT NULL THEN 'contract' ELSE 'subscription' END AS source,
 					cl.id::text AS client_id, cl.name_commercial AS client_name, cl.country AS client_country,
-					ce.legal_name AS entity_name, ce.country AS entity_country, co.legal_name AS company_name,
+					ce.legal_name AS entity_name, ce.country AS entity_country, r.company_id::text AS company_id, co.legal_name AS company_name,
 					COALESCE(ci.product_name, r.product_name) AS product,
 					COALESCE(r.contract_item_id, r.subscription_item_id)::text AS item_id, ci.currency AS item_currency,
 					r.contract_currency, r.company_currency, r.system_currency,
@@ -553,6 +553,7 @@ export class RevenueMetricsService {
 				client_country: str(row.client_country),
 				entity_name: str(row.entity_name),
 				entity_country: str(row.entity_country),
+				company_id: str(row.company_id),
 				company_name: str(row.company_name),
 				product: str(row.product),
 				// Ítem de la fila (D-CTR-2: el 360 › Devengo agrupa por ítem) y su moneda (multimoneda: la del ítem, que puede no ser la del contrato).
@@ -674,6 +675,7 @@ export class RevenueMetricsService {
 		const [fxMissing, noSchedule, noMapping, legacyGap, changedClosed] = await Promise.all([
 			this.data.query(
 				`SELECT c.id::text AS contract_id, c.contract_number, cl.name_commercial AS client_name, co.legal_name AS company_name,
+					co.id::text AS company_id,
 					MIN(to_char(r.period_month, 'YYYY-MM')) AS period, COUNT(*) AS n,
 					BOOL_OR(r.calc_version = 'missing_fx_rate') AS item_fx
 				FROM revenue_schedule_monthly r JOIN contracts c ON c.id = r.contract_id
@@ -683,11 +685,12 @@ export class RevenueMetricsService {
 					AND (r.calc_version = 'missing_fx_rate' OR COALESCE(r.fx_to_system_source, '') LIKE 'missing_fx_rate%' OR COALESCE(r.fx_to_company_source, '') LIKE 'missing_fx_rate%')
 					-- Un mes inactivo del ítem sin montos no es un hueco (misma regla que el rebuild, v0.0.69); los huecos reales se mantienen.
 					AND NOT ${inactiveEmptyRowSql()}
-				GROUP BY 1, 2, 3, 4`,
+				GROUP BY 1, 2, 3, 4, 5`,
 				[holdingId, horizon]
 			),
 			this.data.query(
-				`SELECT c.id::text AS contract_id, c.contract_number, cl.name_commercial AS client_name, co.legal_name AS company_name
+				`SELECT c.id::text AS contract_id, c.contract_number, cl.name_commercial AS client_name, co.legal_name AS company_name,
+					co.id::text AS company_id
 				FROM contracts c LEFT JOIN clients cl ON cl.id = c.client_id LEFT JOIN companies co ON co.id = c.company_id
 				WHERE c.holding_id = $1 AND c.deleted_at IS NULL AND c.status = 'Activo'
 					AND EXISTS (SELECT 1 FROM invoices i WHERE i.contract_id = c.id AND i.is_active AND i.status IN ('Emitida', 'Enviada', 'Pagada', 'Vencida'))
@@ -724,13 +727,14 @@ export class RevenueMetricsService {
 			),
 			this.data.query(
 				`SELECT co.legal_name AS company_name, c.id::text AS contract_id, c.contract_number, cl.name_commercial AS client_name,
+					co.id::text AS company_id,
 					MIN(to_char(r.period_month, 'YYYY-MM')) AS period, COUNT(*) AS n
 				FROM revenue_schedule_monthly r
 				JOIN accounting_period_cutoff apc ON apc.company_id = r.company_id AND apc.holding_id = r.holding_id
 				LEFT JOIN contracts c ON c.id = r.contract_id LEFT JOIN clients cl ON cl.id = c.client_id
 				LEFT JOIN companies co ON co.id = r.company_id
 				WHERE r.holding_id = $1 AND r.period_month <= apc.cutoff_date AND apc.last_action_at IS NOT NULL AND r.updated_at > apc.last_action_at
-				GROUP BY 1, 2, 3, 4`,
+				GROUP BY 1, 2, 3, 4, 5`,
 				[holdingId]
 			),
 		]);
@@ -744,6 +748,7 @@ export class RevenueMetricsService {
 				contract_id: str(row.contract_id),
 				contract_number: str(row.contract_number),
 				client_name: str(row.client_name),
+				company_id: str(row.company_id),
 				company_name: str(row.company_name),
 				period: str(row.period),
 				count: num(row.n),
@@ -755,6 +760,7 @@ export class RevenueMetricsService {
 				contract_id: str(row.contract_id),
 				contract_number: str(row.contract_number),
 				client_name: str(row.client_name),
+				company_id: str(row.company_id),
 				company_name: str(row.company_name),
 				period: null,
 				count: 1,
@@ -791,6 +797,7 @@ export class RevenueMetricsService {
 				contract_id: str(row.contract_id),
 				contract_number: str(row.contract_number),
 				client_name: str(row.client_name),
+				company_id: str(row.company_id),
 				company_name: str(row.company_name),
 				period: str(row.period),
 				count: num(row.n),

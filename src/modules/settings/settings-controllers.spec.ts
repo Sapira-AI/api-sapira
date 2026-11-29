@@ -20,6 +20,7 @@ import { NotificationsService } from '@/modules/notifications/notifications.serv
 import { ProductsController } from '@/modules/products/products.controller';
 import { ProductsModule } from '@/modules/products/products.module';
 
+import { CompaniesCatalogController } from './companies-catalog.controller';
 import { CountriesController } from './countries.controller';
 import { SettingsAccessController } from './settings-access.controller';
 import { SettingsCatalogsController } from './settings-catalogs.controller';
@@ -81,6 +82,11 @@ describe('Controladores de Configuración y Productos', () => {
 
 	it('países: solo sesión (catálogo global, sin holding)', () => {
 		expect(Reflect.getMetadata(GUARDS_METADATA, CountriesController)).toEqual([SupabaseAuthGuard]);
+	});
+
+	it('compañías para etiquetar: sesión y holding activo, sin permiso de módulo', () => {
+		expect(Reflect.getMetadata(GUARDS_METADATA, CompaniesCatalogController)).toEqual([SupabaseAuthGuard, HoldingScopeGuard]);
+		expect(Reflect.getMetadata(REQUIRED_PERMISSIONS_KEY, CompaniesCatalogController.prototype.list)).toBeUndefined();
 	});
 
 	it('SettingsModule y ProductsModule resuelven sus dependencias (guards globales, DataSource, Config, Notificaciones, Factura)', async () => {
