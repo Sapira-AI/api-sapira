@@ -1710,11 +1710,39 @@ describe('item_change sobre un ítem con descuento % (soporte SimpliRoute 23-11,
 		// La línea de diciembre está editada a mano: nada se reescribe y la diferencia entra como línea propia (1 × 871,20).
 		expect(ops(plan, 'update_line')).toEqual([]);
 		expect((ops(plan, 'create_invoices') as Array<{ merge_into: Array<string | null> }>)[0].merge_into).toEqual(['inv-12']);
-		// Cambio de precio (misma cantidad) o de los dos ejes: no es un upsell de cantidad, sigue con su línea propia.
+	});
+
+	it('aumento de precio (misma cantidad) o de los dos ejes: también actualiza la línea del producto (línea única, 29-11); con net_line: false va aparte', () => {
 		const price = planChange(ctx(), change({ quantity: 44, unit_price: 1000, discount_value: 10 }));
 
-		expect(ops(price, 'update_line')).toEqual([]);
-		expect(ops(price, 'create_invoices')).toHaveLength(1);
+		// 44 × 1.000 − 10 % = 39.600 en la línea de PATHFINDER+ de diciembre; ninguna línea nueva.
+		expect(ops(price, 'create_invoices')).toEqual([]);
+		expect(
+			ops(price, 'update_line').map((op) => [
+				op.invoice_id,
+				op.values.quantity,
+				op.values.unit_price,
+				op.values.discount_pct,
+				op.values.subtotal,
+			])
+		).toEqual([['inv-12', 44, 1000, 10, 39600]]);
+		expect(inserted(price)[0]).toMatchObject({
+			categoria: 'UPSELL',
+			quantity: 44,
+			unit_price: 28.8,
+			adjustment_kind: 'price',
+			resulting_unit_price: 1000,
+			resulting_discount_pct: 10,
+		});
+		const both = planChange(ctx(), change({ quantity: 46, unit_price: 1000, discount_value: 10 }));
+
+		expect(ops(both, 'create_invoices')).toEqual([]);
+		expect(ops(both, 'update_line').map((op) => [op.values.quantity, op.values.unit_price, op.values.subtotal])).toEqual([[46, 1000, 41400]]);
+		// La línea aparte queda como opción explícita del pedido.
+		const separate = planChange(ctx(), change({ quantity: 44, unit_price: 1000, discount_value: 10, net_line: false }));
+
+		expect(ops(separate, 'update_line')).toEqual([]);
+		expect(ops(separate, 'create_invoices')).toHaveLength(1);
 	});
 });
 
@@ -3338,6 +3366,58 @@ describe('banco de casuísticas: tipo de ajuste explícito (soporte SimpliRoute 
 
 			// Queda documentado por qué los ajustes existentes se marcan antes de volver a modificar esos contratos.
 			expect(inserted(plan)[0]).toMatchObject({ categoria: 'UPSELL', quantity: 1, unit_price: 200 });
+		});
+	});
+
+	describe('línea única en las facturas por emitir (Domi 23-11 y 29-11)', () => {
+		const lines = (plan: ChangePlan) =>
+			ops(plan, 'update_line').map((op) => [op.invoice_id, op.values.quantity, op.values.unit_price, op.values.subtotal]);
+
+		it.each([
+			['sube la cantidad', { quantity: 12, unit_price: 100 }, 12, 100, 1200],
+			['sube el precio', { quantity: 10, unit_price: 110 }, 10, 110, 1100],
+			['cantidad y precio', { quantity: 12, unit_price: 110 }, 12, 110, 1320],
+		] as const)(
+			'%s desde el inicio de un período por emitir: la línea del producto queda al valor nuevo y no entra otra',
+			(_, ref, quantity, unit, subtotal) => {
+				const plan = change(ref);
+
+				expect(ops(plan, 'create_invoices')).toEqual([]);
+				expect(lines(plan)).toEqual([['inv-12', quantity, unit, subtotal]]);
+			}
+		);
+
+		it('sube el precio con el período ya emitido (15-09): octubre a diciembre en una línea; solo los días de septiembre van en una línea prorrateada', () => {
+			const plan = change({ quantity: 10, unit_price: 110 }, context(), { effective_date: '2026-09-15' });
+			const [created] = ops(plan, 'create_invoices');
+
+			expect(lines(plan)).toEqual([
+				['inv-10', 10, 110, 1100],
+				['inv-11', 10, 110, 1100],
+				['inv-12', 10, 110, 1100],
+			]);
+			// 15 al 30 de septiembre: 16 de 30 días de la diferencia (10 × 10 = 100) → 53,33, sumada a la factura de octubre.
+			expect(created.merge_into).toEqual(['inv-10']);
+			expect(
+				created.invoices[0].lines.map((line: { billing_period_start: string; billing_period_end: string; subtotal: number }) => [
+					line.billing_period_start,
+					line.billing_period_end,
+					line.subtotal,
+				])
+			).toEqual([['2026-09-15', '2026-09-30', 53.33]]);
+		});
+
+		it('si una línea del producto está editada a mano o tiene consumo, el aumento va con su línea aparte (no se pierde cobro)', () => {
+			const edited = context({
+				invoices: context().invoices.map((invoice) => ({
+					...invoice,
+					lines: invoice.lines.map((line) => (line.id === 'line-12-lic' ? { ...line, quantity_source: 'manual' as const } : line)),
+				})),
+			});
+			const plan = change({ quantity: 10, unit_price: 110 }, edited);
+
+			expect(ops(plan, 'update_line')).toEqual([]);
+			expect(ops(plan, 'create_invoices')[0].merge_into).toEqual(['inv-12']);
 		});
 	});
 

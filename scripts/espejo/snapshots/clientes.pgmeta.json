@@ -994,7 +994,7 @@
  "client_activity_notes": {
   "name": "public.client_activity_notes",
   "rls_enabled": true,
-  "rows": 1,
+  "rows": 7,
   "columns": [
    {
     "name": "id",

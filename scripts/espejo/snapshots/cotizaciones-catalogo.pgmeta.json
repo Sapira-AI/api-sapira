@@ -2,7 +2,7 @@
  "quotes": {
   "name": "public.quotes",
   "rls_enabled": true,
-  "rows": 456,
+  "rows": 485,
   "columns": [
    {
     "name": "id",
@@ -952,7 +952,7 @@
  "quote_events": {
   "name": "public.quote_events",
   "rls_enabled": true,
-  "rows": 51,
+  "rows": 107,
   "columns": [
    {
     "name": "id",

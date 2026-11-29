@@ -2,7 +2,7 @@
  "contracts": {
   "name": "public.contracts",
   "rls_enabled": true,
-  "rows": 898,
+  "rows": 906,
   "columns": [
    {
     "name": "id",
@@ -1030,7 +1030,7 @@
  "contract_items": {
   "name": "public.contract_items",
   "rls_enabled": true,
-  "rows": 1500,
+  "rows": 1546,
   "columns": [
    {
     "name": "id",
@@ -1476,6 +1476,39 @@
      "updatable"
     ],
     "comment": "Ciclo propio del ítem (1–31): sus períodos parten ese día, sin tramo prorrateado, y emite en su propia fecha. NULL = ciclo del contrato (contracts.billing_anchor_day)"
+   },
+   {
+    "name": "adjustment_kind",
+    "data_type": "text",
+    "format": "text",
+    "type": "text",
+    "options": [
+     "nullable",
+     "updatable"
+    ],
+    "comment": "Qué cambió el ajuste (solo UPSELL/DOWNSELL/CHURN con related_item_id): quantity = unidades al precio vigente; price = precio de las unidades que ya había; price_and_quantity = renegociación. NULL = ajuste anterior a la marca o ítem base"
+   },
+   {
+    "name": "resulting_unit_price",
+    "data_type": "numeric",
+    "format": "numeric",
+    "type": "numeric(18,6)",
+    "options": [
+     "nullable",
+     "updatable"
+    ],
+    "comment": "Precio unitario mensual de lista (antes del descuento) con que quedó el producto tras este ajuste. Solo en ajustes que tocan el precio (adjustment_kind price o price_and_quantity); NULL en el resto"
+   },
+   {
+    "name": "resulting_discount_pct",
+    "data_type": "numeric",
+    "format": "numeric",
+    "type": "numeric(7,4)",
+    "options": [
+     "nullable",
+     "updatable"
+    ],
+    "comment": "Descuento % con que quedó el producto tras este ajuste (0–100). Solo en ajustes que tocan el precio (adjustment_kind price o price_and_quantity); NULL en el resto"
    }
   ],
   "primary_keys": [
@@ -2032,7 +2065,7 @@
  "contract_lifecycle_events": {
   "name": "public.contract_lifecycle_events",
   "rls_enabled": true,
-  "rows": 1998,
+  "rows": 2810,
   "columns": [
    {
     "name": "id",
@@ -4954,7 +4987,7 @@
  "consumption_entries": {
   "name": "public.consumption_entries",
   "rls_enabled": true,
-  "rows": 385,
+  "rows": 443,
   "columns": [
    {
     "name": "id",
@@ -5270,7 +5303,7 @@
  "consumption_entry_revisions": {
   "name": "public.consumption_entry_revisions",
   "rls_enabled": true,
-  "rows": 397,
+  "rows": 487,
   "columns": [
    {
     "name": "id",
@@ -5599,7 +5632,7 @@
  "contract_scheduled_changes": {
   "name": "public.contract_scheduled_changes",
   "rls_enabled": true,
-  "rows": 2,
+  "rows": 15,
   "columns": [
    {
     "name": "id",

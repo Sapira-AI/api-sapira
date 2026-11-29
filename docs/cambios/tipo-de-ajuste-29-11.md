@@ -3,7 +3,7 @@
 Origen: soporte SimpliRoute del 29-11, casos EOX **S02655** y **S07273**. La tabla de productos del Contrato 360 mostraba PATHFINDER+
 con cantidad 2 y eran 4. El MRR (5,80) y las facturas (4 × 1,45) estaban bien: el error estaba en cómo se agrupan los ítems.
 
-Es la **entrega 1** del arreglo del cambio de precio o cantidad. Va junto con lo del 23-11
+Es la **entrega 1** del arreglo del cambio de precio o cantidad, desplegada en QA y en producción el 29-11 (API v0.0.172, front v0.1.110; migración de esquema aplicada en los dos entornos antes del código). Va junto con lo del 23-11
 ([`item-change-descuento-23-11.md`](./item-change-descuento-23-11.md)). La entrega 2 es el camino único del formulario y la vista previa.
 
 ## El bug
@@ -73,7 +73,7 @@ productos parten de lo vigente al cambiar de camino en el paso 1 (detalle en el 
 
 ## Ajustes que ya existen: solo SimpliRoute (decisión de Domi 29-11)
 
-Migración aparte, **sin aplicar**: `1792540000000-MarcaAjustesExistentesSimpliRoute`. Marca solo el ajuste cuyo evento de creación dice
+Migración aparte: `1792540000000-MarcaAjustesExistentesSimpliRoute`, **aplicada en producción el 29-11** con el OK de Domi (43 ajustes marcados; la huella de ítems sin la marca, contratos, facturas y eventos de SimpliRoute quedó igual antes y después; con la agrupación real S02655 da 4 × 1,45 y S07273 da 2 × 968). Marca solo el ajuste cuyo evento de creación dice
 qué cambió (`contract_lifecycle_events.items_affected` lo nombra, mismo día ± 1 que su `booking_date`):
 
 | Subtipo del evento | Marca |

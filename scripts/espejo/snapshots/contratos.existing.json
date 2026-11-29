@@ -1303,6 +1303,39 @@
     "precision": null,
     "scale": null,
     "array": false
+   },
+   "adjustment_kind": {
+    "type": "text",
+    "nullable": true,
+    "primary": false,
+    "generated": null,
+    "default": null,
+    "length": null,
+    "precision": null,
+    "scale": null,
+    "array": false
+   },
+   "resulting_unit_price": {
+    "type": "numeric",
+    "nullable": true,
+    "primary": false,
+    "generated": null,
+    "default": null,
+    "length": null,
+    "precision": 18,
+    "scale": 6,
+    "array": false
+   },
+   "resulting_discount_pct": {
+    "type": "numeric",
+    "nullable": true,
+    "primary": false,
+    "generated": null,
+    "default": null,
+    "length": null,
+    "precision": 7,
+    "scale": 4,
+    "array": false
    }
   },
   "uniques": {},
@@ -1395,6 +1428,14 @@
    }
   },
   "checks": [
+   {
+    "name": "contract_items_resulting_discount_pct_check",
+    "expression": "\"resulting_discount_pct\" IS NULL OR (\"resulting_discount_pct\" >= 0 AND \"resulting_discount_pct\" <= 100)"
+   },
+   {
+    "name": "contract_items_adjustment_kind_check",
+    "expression": "(adjustment_kind IS NULL) OR (adjustment_kind = ANY (ARRAY['quantity'::text, 'price'::text, 'price_and_quantity'::text]))"
+   },
    {
     "name": "contract_items_billing_anchor_day_check",
     "expression": "\"billing_anchor_day\" IS NULL OR (\"billing_anchor_day\" >= 1 AND \"billing_anchor_day\" <= 31)"
