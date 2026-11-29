@@ -19,7 +19,15 @@ import {
 	voidedSql,
 } from './contract-360';
 import { derivedFxPolicy } from './contract-invoices';
-import { buildItemGroups, deriveItemStatus, type ItemGroup, type PendingInvoiceLine, type PricedContractItem } from './contract-items';
+import {
+	ADJUSTMENT_COLUMNS,
+	buildItemGroups,
+	deriveItemStatus,
+	type ItemGroup,
+	type PendingInvoiceLine,
+	type PricedContractItem,
+	toAdjustmentKind,
+} from './contract-items';
 import { loadItemPauses, loadOpenRenewalProposals, loadRenewalReminder } from './contract-renewals';
 import { CONTRACT_DERIVED_STATUSES, type ContractDerivedStatus, derivedStatusLateral } from './contract-status';
 import { isUnifiedType, UNIFIED_READ_SQL, type UnifiedReadFields, unifiedReadFields } from './invoice-consolidation-read';
@@ -1037,7 +1045,8 @@ export class ContractsService {
 					ci.monthly_price, ci.billing_period_price, ci.final_price, ci.term_months, ci.billing_frequency, ci.billing_method,
 					ci.is_recurring, ci.start_date::text AS start_date, ci.end_date::text AS end_date,
 					ci.booking_date::text AS booking_date, ci.churn_date::text AS churn_date,
-					ci.related_item_id, ci.renews_item_id, ci.renewed_by_item_id, ci.auto_renew, ci.currency, ci.billing_anchor_day, ${PRICE_COLUMNS},
+					ci.related_item_id, ci.renews_item_id, ci.renewed_by_item_id, ci.auto_renew, ci.currency, ci.billing_anchor_day,
+					${ADJUSTMENT_COLUMNS}, ${PRICE_COLUMNS},
 					bm.id AS metric_id, bm.code AS metric_code, bm.name AS metric_name, bm.unit AS metric_unit, bm.aggregation AS metric_aggregation,
 					lp.id AS catalog_price_id, lp.name AS catalog_price_name, lp.version AS catalog_price_version
 				FROM contract_items ci
@@ -1094,6 +1103,10 @@ export class ContractsService {
 				currency: toText(row.currency),
 				/** Ciclo propio del ítem (§9.3.9): día 1–31; null = el del contrato. */
 				billing_anchor_day: toNullableNumber(row.billing_anchor_day),
+				/** 29-11: qué cambió el ajuste (cantidad, precio o ambos) y el precio con que quedó el producto; null en ítems base o ajustes sin marca. */
+				adjustment_kind: toAdjustmentKind(row.adjustment_kind),
+				resulting_unit_price: toNullableNumber(row.resulting_unit_price),
+				resulting_discount_pct: toNullableNumber(row.resulting_discount_pct),
 			};
 			const price = priceSummaryFromRow(row);
 

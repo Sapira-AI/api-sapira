@@ -45,8 +45,38 @@ export interface ContractItem {
 	currency: string | null;
 	/** Ciclo propio del ítem (§9.3.9, `contract_items.billing_anchor_day`); null/ausente = ciclo del contrato. */
 	billing_anchor_day?: number | null;
+	/**
+	 * Qué cambió el ajuste (solo en UPSELL / DOWNSELL / CHURN con ítem relacionado; `docs/cambios/tipo-de-ajuste-29-11.md`): lo escribe
+	 * la API al crearlo. null/ausente = ajuste anterior a la marca (la agrupación cae a la heurística de siempre).
+	 */
+	adjustment_kind?: AdjustmentKind | null;
+	/** Precio unitario mensual de lista (antes del descuento) con que quedó el producto tras un ajuste que tocó el precio; null si no lo tocó. */
+	resulting_unit_price?: number | null;
+	/** Descuento % con que quedó el producto tras un ajuste que tocó el precio; null si no lo tocó. */
+	resulting_discount_pct?: number | null;
 	status: ContractItemStatus;
 }
+
+/**
+ * Tipo explícito de un ajuste (EOX S02655, 29-11): `quantity` = cambian las unidades al precio vigente; `price` = cambia el precio de las
+ * unidades que ya había (su cantidad es la del producto, no unidades nuevas); `price_and_quantity` = renegociación (cambian las dos).
+ * Antes se adivinaba comparando cantidades: un upsell de 2 unidades sobre un ítem de 2 y un ajuste de precio sobre esas 2 son idénticos en datos.
+ */
+export const ADJUSTMENT_KINDS = ['quantity', 'price', 'price_and_quantity'] as const;
+export type AdjustmentKind = (typeof ADJUSTMENT_KINDS)[number];
+
+/**
+ * Columnas de la marca en un SELECT sobre `contract_items ci`. Se leen desde `to_jsonb(ci)` y no como `ci.<columna>` para que la lectura
+ * no falle en una base donde la migración `1792530000000-ContractItemAdjustmentKind` todavía no corrió (devuelven NULL = sin marca): el
+ * 360 y la vista previa siguen andando si el código llega antes que la migración. La escritura de un ajuste sí necesita las columnas.
+ */
+export const ADJUSTMENT_COLUMNS = `to_jsonb(ci)->>'adjustment_kind' AS adjustment_kind,
+					to_jsonb(ci)->>'resulting_unit_price' AS resulting_unit_price,
+					to_jsonb(ci)->>'resulting_discount_pct' AS resulting_discount_pct`;
+
+/** Lee la marca de la base (texto libre) como tipo: cualquier otro valor es "sin marca". */
+export const toAdjustmentKind = (value: unknown): AdjustmentKind | null =>
+	(ADJUSTMENT_KINDS as readonly string[]).includes(String(value ?? '')) ? (value as AdjustmentKind) : null;
 
 /** Precio del ítem en `GET /contracts/:id/items` (el resto de lectores de ítems no lo cargan). */
 export interface PricedItemFields {
@@ -165,7 +195,7 @@ type GroupableItem = Pick<
 	| 'related_item_id'
 	| 'currency'
 > &
-	Partial<Pick<ContractItem, 'renews_item_id'>>;
+	Partial<Pick<ContractItem, 'renews_item_id' | 'adjustment_kind'>>;
 
 const num = (value: unknown) => Number(value) || 0;
 /** Ajuste (delta) = categoría UPSELL, DOWNSELL o el espejo CHURN de una baja total. */
@@ -183,9 +213,10 @@ const round2 = (value: number) => Math.round(value * 100) / 100;
  *
  * - Ámbito = ítems vigentes ya iniciados (un ajuste o renovación con inicio futuro aún no cuenta). Si ninguno inició,
  *   los vigentes (igual que la app actual).
- * - Cantidad = Σ cantidad de los ítems base + por cada ajuste: si es de **precio** (su cantidad es igual a la de su
- *   ítem relacionado) aporta 0; si no, UPSELL suma y DOWNSELL resta. Si el total no es positivo, la del ítem base más
- *   reciente.
+ * - Cantidad = Σ cantidad de los ítems base + por cada ajuste: si es de **precio** aporta 0; si no, UPSELL suma y DOWNSELL
+ *   resta. Que sea de precio lo dice su marca (`adjustment_kind`, 29-11); solo un ajuste anterior a la marca cae a la heurística
+ *   de siempre (su cantidad es igual a la de su ítem relacionado), que no distingue un upsell de N unidades sobre un ítem de N
+ *   de un ajuste de precio sobre esas N (EOX S02655: mostraba 2 y eran 4). Si el total no es positivo, la del ítem base más reciente.
  * - MRR = Σ `monthly_price`; monto por factura = Σ `billing_period_price`; unitario efectivo = MRR ÷ cantidad.
  * - Próxima factura = la Por Emitir activa más próxima con líneas de los ítems del grupo; `matches` si su monto
  *   difiere del monto por factura en 0,05 o menos.
@@ -272,8 +303,11 @@ export const buildItemGroups = <T extends GroupableItem>(
 
 			if (!isDelta(item)) return sum + quantity;
 			const relatedQuantity = item.related_item_id ? quantityById.get(item.related_item_id) : undefined;
-			const isPriceAdjustment =
-				relatedQuantity !== undefined && Number.isFinite(relatedQuantity) && Math.abs(quantity - relatedQuantity) < 1e-6;
+			const kind = toAdjustmentKind(item.adjustment_kind);
+			// Con marca no se adivina. Sin marca (ajuste anterior al 29-11), la heurística de siempre.
+			const isPriceAdjustment = kind
+				? kind === 'price'
+				: relatedQuantity !== undefined && Number.isFinite(relatedQuantity) && Math.abs(quantity - relatedQuantity) < 1e-6;
 
 			if (isPriceAdjustment) return sum;
 
