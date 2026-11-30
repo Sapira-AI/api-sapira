@@ -360,6 +360,8 @@ export interface ChangeInvoiceRow {
 	unified_state?: UnifiedState | null;
 	/** Folio (o id) de su unificada, para los avisos. */
 	unified_number?: string | null;
+	/** Fecha de emisión de la unificada (para nombrarla cuando aún no tiene folio). */
+	unified_issue_date?: string | null;
 	/** RUT/tax id del receptor guardado en la factura (para el antes del cambio de razón social). */
 	client_tax_id?: string | null;
 	/** NC: motivo (`churn`, `downsell`…) y factura que acredita. `reactivate` cancela las NC del churn pendientes de emisión electrónica (`creditNotePendingEmission`). */
@@ -1114,6 +1116,10 @@ export const conversionOf = (contract: ChangeContractRow, extra: FxPeriodRate[] 
 export type UnifiedState = 'editable' | 'in_erp' | 'issued';
 
 /** Origen dentro de una unificada Por Emitir sin borrador en el ERP: se edita como Por Emitir y la unificada se re-copia (Brightcell 10-11). */
+/** Cómo se nombra una unificada en avisos y bloqueos: su folio o, si aún no lo tiene, su fecha de emisión (nunca el identificador interno). */
+export const unifiedLabel = (number: string | null | undefined, issueDate: string | null | undefined) =>
+	number ?? (issueDate ? `por emitir del ${issueDate}` : 'por emitir');
+
 export const isOriginOfEditableUnified = (invoice: ChangeInvoiceRow) =>
 	!invoice.is_active && !!invoice.consolidated_into_invoice_id && invoice.unified_state === 'editable';
 
@@ -1487,6 +1493,8 @@ class Planner {
 	forceManual = false;
 	/** Corrección del modelo de precio: las líneas rehechas vuelven a su misma Por Emitir, también si su fecha de emisión ya pasó. */
 	mergeIntoPast = false;
+	/** Tramo previo de un aumento (clave del ítem nuevo → Por Emitir): va a la factura cuya línea actualiza el mismo cambio. */
+	cycleTargets = new Map<string, string>();
 	/** Ítems de ciclo propio (§9.3.9), existentes y nuevos (`new:N`): `mergeTarget` solo los funde con PE de la misma fecha exacta. */
 	readonly ownCycleKeys = new Set<string>();
 	/** Campos opcionales del preview que agrega cada tipo (decisiones, sugerencias, pactos, tasas extendidas, ramas de reactivación). */
@@ -2329,7 +2337,7 @@ class Planner {
 
 		for (const invoice of this.ctx.invoices.filter(isUnified)) {
 			if (!affects(invoice)) continue;
-			const label = invoice.invoice_number ?? invoice.id;
+			const label = unifiedLabel(invoice.invoice_number, invoice.issue_date);
 
 			if (invoice.status !== PENDING_STATUS || !invoice.is_active) continue; // emitida: camino de siempre en el contrato principal
 			notice(invoice.id, label, invoice.odoo_invoice_id ? 'in_erp' : 'editable');
@@ -2340,7 +2348,7 @@ class Planner {
 
 		for (const invoice of this.ctx.invoices) {
 			if (!invoice.consolidated_into_invoice_id || !invoice.unified_state || !(affects(invoice) || touched(invoice))) continue;
-			notice(invoice.consolidated_into_invoice_id, invoice.unified_number ?? invoice.consolidated_into_invoice_id, invoice.unified_state);
+			notice(invoice.consolidated_into_invoice_id, unifiedLabel(invoice.unified_number, invoice.unified_issue_date), invoice.unified_state);
 		}
 	}
 
@@ -2501,7 +2509,7 @@ class Planner {
 			: null;
 
 		// El tramo suelto (S3-17) nunca se fusiona: es una factura propia el día de inicio del ítem.
-		const mergeInto = invoices.map((invoice, index) => (stubs.has(index) ? null : this.mergeTarget(invoice)));
+		const mergeInto = invoices.map((invoice, index) => (stubs.has(index) ? null : (this.cycleTarget(invoice) ?? this.mergeTarget(invoice))));
 
 		// Tasa fija (Domi 08-10): avisa, no bloquea (la tasa se exige al emitir), y en UN solo aviso. Las líneas que se suman a una Por Emitir
 		// heredan su tasa (S6-2, F3) y no cuentan; los avisos por período del generador se reemplazan por este resumen.
@@ -2762,6 +2770,27 @@ class Planner {
 			fixed_rates: restored.map((invoice) => (fixed && invoice.fx !== null && invoice.fx !== 1 ? invoice.fx : null)),
 			merge_into: mergeInto,
 		});
+	}
+
+	/**
+	 * Por Emitir a la que va una factura generada cuyas líneas son todas el tramo previo de un aumento con destino (`cycleTargets`): la
+	 * misma factura cuya línea del producto actualiza el cambio, sin mirar su fecha de emisión. null si las líneas no comparten destino o
+	 * la factura ya no recibe líneas (moneda o documento distintos, facturada por OC): sigue la regla del mes (`mergeTarget`).
+	 */
+	cycleTarget(invoice: PreviewInvoice): string | null {
+		const targets = new Set(invoice.lines.map((line) => this.cycleTargets.get(line.item_key) ?? null));
+		const [targetId] = [...targets];
+
+		if (targets.size !== 1 || !targetId) return null;
+		const row = this.ctx.invoices.find((candidate) => candidate.id === targetId);
+
+		return row &&
+			isEditablePending(row) &&
+			!isPartialBilled(row) &&
+			upper(row.invoice_currency) === upper(invoice.currency) &&
+			(row.document_type ?? 'FACTURA') === invoice.document_type
+			? row.id
+			: null;
 	}
 
 	/** ¿La Por Emitir es de ciclo propio? (todas sus líneas de ítem son de ítems con día de ciclo propio, §9.3.9). */
@@ -5544,8 +5573,11 @@ export function planItemChange(ctx: ChangeContext, req: ContractChangeRequestDto
 			);
 		}
 		const groupIds = new Set(group.item_ids);
+		// Lo ya emitido del producto. En un contrato secundario la factura de origen de una unificada emitida queda Por Emitir inactiva: para
+		// el UPSELL cuenta como emitida (Reutter CTR-2026-173, 30-11: sin esto el período emitido no se reconocía y la unificada emitida
+		// bloqueaba el cambio, que no la toca). La rebaja conserva su frontera: lo emitido dentro de una unificada se corrige desde ella.
 		const frontier = ctx.invoices
-			.filter(isIssued)
+			.filter((invoice) => isIssued(invoice) || (delta.categoria === 'UPSELL' && countsAsIssuedLine(invoice)))
 			.flatMap((invoice) => invoice.lines)
 			.filter((line) => line.contract_item_id && groupIds.has(line.contract_item_id))
 			.map((line) => line.billing_period_end ?? '')
@@ -5612,7 +5644,10 @@ export function planItemChange(ctx: ChangeContext, req: ContractChangeRequestDto
 			);
 		}
 		// Modo compensación: lo emitido solo se mide (también dentro de una unificada emitida); las unificadas cuentan desde lo que falta emitir.
-		p.assertNoUnified(groupIds, retroactive ? addDays(issuedUntil!, 1) : start);
+		// Igual el UPSELL dentro de un período emitido: la diferencia va prorrateada a una factura por emitir y la emitida no se toca.
+		const upsellOverIssued = delta.categoria === 'UPSELL' && !!frontier && start <= frontier;
+
+		p.assertNoUnified(groupIds, retroactive ? addDays(issuedUntil!, 1) : upsellOverIssued ? addDays(frontier!, 1) : start);
 		const term = monthsCeil(start, item.end_date);
 		// El mensual del ajuste sale de `unit × qty` (= ΔMRR) en UPSELL y DOWNSELL (`pricingFields`, 28-10), así que el valor es el real por
 		// días: Σ facturas = TV también cuando la rebaja parte a mitad de período. En inicio de período da ΔMRR × término, como siempre.
@@ -5942,7 +5977,14 @@ export function planItemChange(ctx: ChangeContext, req: ContractChangeRequestDto
 			if (!merge) newItems.push(newItem);
 			else {
 				if (merge.head_end) {
-					// Tramo previo a las líneas actualizadas: solo él se genera como línea propia (próximo ciclo o "Cobrar ahora").
+					// Tramo previo a las líneas actualizadas: solo él se genera como línea propia (próximo ciclo o "Cobrar ahora"). En "próxima
+					// factura" va a la primera Por Emitir cuya línea actualiza este cambio, aunque su fecha de emisión ya haya pasado o esté
+					// reprogramada a otro mes (Reutter 30-11: quedaba en una factura suelta con fecha pasada, fuera de la unificada).
+					const [next] = [...merge.rows].sort((a, b) =>
+						(a.base.billing_period_start ?? '').localeCompare(b.base.billing_period_start ?? '')
+					);
+
+					if ((req.change.first_period_invoice ?? 'cycle') === 'cycle') p.cycleTargets.set(newItem.key, next.invoice.id);
 					newItems.push({
 						...newItem,
 						end_date: merge.head_end,
@@ -6801,7 +6843,7 @@ export function planBillingConditions(ctx: ChangeContext, req: ContractChangeReq
 			resynced.add(invoice.consolidated_into_invoice_id);
 			p.warn(
 				'unified_resync',
-				`¿Aplicar la nueva política de tipo de cambio a la factura unificada ${invoice.unified_number ?? invoice.consolidated_into_invoice_id}? Al confirmar, la tasa se aplica a sus facturas de origen y la unificada se actualiza sola, conservando OC, fecha y glosas`
+				`¿Aplicar la nueva política de tipo de cambio a la factura unificada ${unifiedLabel(invoice.unified_number, invoice.unified_issue_date)}? Al confirmar, la tasa se aplica a sus facturas de origen y la unificada se actualiza sola, conservando OC, fecha y glosas`
 			);
 		}
 		if (keptFx.length)

@@ -3202,6 +3202,169 @@ describe('unificadas (Brightcell 10-11): los orígenes de una unificada Por Emit
 	});
 });
 
+/**
+ * Contrato secundario de una unificación (soporte SimpliRoute Reutter CTR-2026-173, 30-11): sus facturas de origen quedan Por Emitir
+ * inactivas dentro de la unificada del contrato principal. Octubre va en una unificada ya emitida, noviembre en una unificada por emitir
+ * sin folio (emisión 27-11, ya pasada) y diciembre es una Por Emitir propia. Hoy 29-11; Licencia 10 × 100.
+ */
+describe('upsell en un contrato secundario con un período dentro de una unificada emitida (Reutter CTR-2026-173, 30-11)', () => {
+	const secundario = (november: 'editable' | 'in_erp' = 'editable') =>
+		context({
+			today: '2026-11-29',
+			invoices: context().invoices.map((invoice) =>
+				invoice.id === 'inv-10'
+					? {
+							...invoice,
+							is_active: false,
+							consolidated_into_invoice_id: 'uni-10',
+							unified_number: 'FAC 028436',
+							unified_state: 'issued' as const,
+						}
+					: invoice.id === 'inv-11'
+						? {
+								...invoice,
+								issue_date: '2026-11-27',
+								is_active: false,
+								consolidated_into_invoice_id: 'uni-11',
+								unified_number: null,
+								unified_issue_date: '2026-11-27',
+								unified_state: november,
+							}
+						: invoice
+			),
+		});
+	const cambio = (ref: Record<string, unknown>, change: Record<string, unknown> = {}, ctx = secundario()) =>
+		planChange(
+			ctx,
+			request({ type: 'item_change', ...change, items: [{ item_id: LICENCIA, ...ref }] } as never, {
+				effective_date: '2026-10-22',
+				reason: 'ok',
+			})
+		);
+	const created = (plan: ChangePlan) =>
+		ops(plan, 'create_invoices') as Array<{
+			invoices: Array<{ issue_date: string; lines: Array<{ subtotal: number; billing_period_start: string; billing_period_end: string }> }>;
+			merge_into: Array<string | null>;
+		}>;
+	const codes = (plan: ChangePlan) => ({
+		blockers: plan.preview.blockers.map((blocker) => blocker.code),
+		warnings: plan.preview.warnings.map((warning) => warning.code),
+	});
+
+	it('+2 desde el 22-10 en la próxima factura: sin bloqueo; la unificada emitida no se toca y el proporcional de octubre va a la factura de noviembre, que pasa a 12 y actualiza su unificada', () => {
+		const plan = cambio({ quantity: 12, unit_price: 100 });
+		const [create] = created(plan);
+
+		expect(codes(plan).blockers).toEqual([]);
+		expect(codes(plan).warnings).toEqual(expect.arrayContaining(['upsell_within_issued_period', 'unified_resync']));
+		expect(plan.preview.warnings.find((warning) => warning.code === 'upsell_within_issued_period')?.message).toContain(
+			'ya está facturado hasta el 2026-10-31'
+		);
+		// La unificada sin folio se nombra por su fecha, nunca por su identificador interno.
+		expect(plan.preview.warnings.find((warning) => warning.code === 'unified_resync')?.message).toContain('por emitir del 2026-11-27');
+		expect(JSON.stringify(plan.preview.warnings)).not.toContain('uni-11');
+		// 22–31 oct: 10 de 31 días × 200 = 64,52, a la factura de noviembre aunque su emisión (27-11) ya pasó.
+		expect(
+			create.invoices.map((invoice) => invoice.lines.map((line) => [line.billing_period_start, line.billing_period_end, line.subtotal]))
+		).toEqual([[['2026-10-22', '2026-10-31', 64.52]]]);
+		expect(create.merge_into).toEqual(['inv-11']);
+		expect(plan.preview.invoices.created).toEqual([]);
+		expect(
+			(ops(plan, 'update_line') as Array<{ line_id: string; values: Record<string, unknown> }>).map((op) => [
+				op.line_id,
+				op.values.quantity,
+				op.values.subtotal,
+			])
+		).toEqual([
+			['line-11-lic', 12, 1200],
+			['line-12-lic', 12, 1200],
+		]);
+		expect(plan.preview.invoices.updated.find((entry) => entry.id === 'inv-11')).toMatchObject({
+			subtotal_before: 1200,
+			subtotal_after: 1464.52,
+		});
+		expect(plan.preview.invoices.updated.find((entry) => entry.id === 'inv-12')).toMatchObject({ subtotal_after: 1400 });
+		expect(plan.ops.some((op) => JSON.stringify(op).includes('inv-10'))).toBe(false);
+		expect(inserted(plan)[0]).toMatchObject({ categoria: 'UPSELL', quantity: 2, start_date: '2026-10-22', end_date: '2026-12-31' });
+	});
+
+	it('con "Cobrar ahora": tampoco bloquea; el proporcional va en una factura aparte y noviembre y diciembre pasan a 12 en su línea', () => {
+		const plan = cambio({ quantity: 12, unit_price: 100 }, { first_period_invoice: 'immediate' });
+		const [create] = created(plan);
+
+		expect(codes(plan).blockers).toEqual([]);
+		expect(create.merge_into).toEqual([null]);
+		expect(create.invoices[0].lines[0]).toMatchObject({ billing_period_start: '2026-10-22', billing_period_end: '2026-10-31', subtotal: 64.52 });
+		expect((ops(plan, 'update_line') as Array<{ line_id: string }>).map((op) => op.line_id)).toEqual(['line-11-lic', 'line-12-lic']);
+		expect(plan.ops.some((op) => JSON.stringify(op).includes('inv-10'))).toBe(false);
+	});
+
+	it('aumento de precio (10 × 100 → 10 × 110): mismo camino, sin bloqueo por la unificada emitida', () => {
+		const plan = cambio({ quantity: 10, unit_price: 110 });
+
+		expect(codes(plan).blockers).toEqual([]);
+		expect(codes(plan).warnings).toContain('upsell_within_issued_period');
+		expect(created(plan)[0].merge_into).toEqual(['inv-11']);
+		expect(
+			(ops(plan, 'update_line') as Array<{ line_id: string; values: Record<string, unknown> }>).map((op) => [
+				op.line_id,
+				op.values.unit_price,
+				op.values.subtotal,
+			])
+		).toEqual([
+			['line-11-lic', 110, 1100],
+			['line-12-lic', 110, 1100],
+		]);
+	});
+
+	it('la próxima factura está en una unificada con borrador en el ERP: bloquea solo por esa, con el paso de restablecer; la emitida no bloquea', () => {
+		const plan = cambio({ quantity: 12, unit_price: 100 }, {}, secundario('in_erp'));
+
+		expect(codes(plan).blockers).toEqual(['unified_invoice_in_erp']);
+		expect(plan.preview.blockers[0]).toMatchObject({
+			message:
+				'La factura unificada por emitir del 2026-11-27 ya está como borrador en el ERP e incluye líneas de los ítems afectados desde el 2026-11-01',
+			next_step: expect.stringContaining('Restablecer borrador del ERP'),
+		});
+	});
+
+	it('la rebaja no cambia: rige desde el próximo período (01-11), sin bloqueo por la unificada emitida', () => {
+		const plan = cambio({ quantity: 8, unit_price: 100 });
+
+		expect(codes(plan).blockers).toEqual([]);
+		expect(codes(plan).warnings).toEqual(expect.arrayContaining(['downsell_from_next_period', 'unified_resync']));
+		expect(inserted(plan)[0]).toMatchObject({ categoria: 'DOWNSELL', start_date: '2026-11-01' });
+	});
+
+	it('un cambio que sí corta lo emitido (baja del ítem desde el 22-10) sigue bloqueando: la unificada emitida se corrige desde ella', () => {
+		const plan = planChange(secundario(), request({ type: 'item_remove', items: [{ item_id: LICENCIA }] }, { effective_date: '2026-10-22' }));
+
+		expect(codes(plan).blockers).toContain('unified_issued');
+		expect(plan.preview.blockers.find((blocker) => blocker.code === 'unified_issued')?.message).toContain('FAC 028436');
+	});
+
+	it('sin unificadas: con octubre emitido y la factura de noviembre reprogramada a una fecha ya pasada, el proporcional igual va a noviembre', () => {
+		const plan = cambio(
+			{ quantity: 12, unit_price: 100 },
+			{},
+			context({
+				today: '2026-11-29',
+				invoices: context().invoices.map((invoice) =>
+					invoice.id === 'inv-10'
+						? { ...invoice, status: 'Emitida', invoice_number: 'F-10' }
+						: invoice.id === 'inv-11'
+							? { ...invoice, issue_date: '2026-11-27' }
+							: invoice
+				),
+			})
+		);
+
+		expect(codes(plan).blockers).toEqual([]);
+		expect(created(plan)[0].merge_into).toEqual(['inv-11']);
+		expect(plan.preview.invoices.created).toEqual([]);
+	});
+});
+
 describe('repriceConsumptionLine · precio unitario del período (Ransa, Domi 13-11)', () => {
 	const item = { raw: { price_id: 'price-1', price_model: 'standard', price_quantity_type: 'metered', price_unit_amount: '19.92' } };
 	const line = (consumption: ChangeInvoiceLineRow['consumption']) =>

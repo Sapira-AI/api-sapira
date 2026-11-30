@@ -1703,7 +1703,7 @@ export class ContractChangesService {
 					i.issue_date::text AS issue_date, i.due_date::text AS due_date, i.client_entity_id, i.contract_currency, i.invoice_currency,
 					i.fx_contract_to_invoice, i.tax_rate, i.amount_contract_currency, i.vat, i.amount_invoice_currency, i.total_invoice_currency,
 					i.odoo_invoice_id, i.sent_to_odoo_at, i.client_tax_id, i.credit_reason, i.credit_type, i.related_invoice_id, ${voidedSql('i')} AS voided,
-					(i.dte_id IS NOT NULL) AS electronic, i.consolidated_into_invoice_id, u.invoice_number AS unified_number, u.status AS unified_status, u.is_active AS unified_active,
+					(i.dte_id IS NOT NULL) AS electronic, i.consolidated_into_invoice_id, u.invoice_number AS unified_number, u.issue_date::text AS unified_issue_date, u.status AS unified_status, u.is_active AS unified_active,
 					u.odoo_invoice_id AS unified_odoo_invoice_id,
 					(SELECT COUNT(*) FROM invoice_references r WHERE r.invoice_id = i.id)
 						+ (SELECT COUNT(*) FROM invoice_reference_links rl WHERE rl.invoice_id = i.id) AS references_count
@@ -1946,6 +1946,7 @@ export class ContractChangesService {
 			is_legacy: row.is_legacy === true,
 			consolidated_into_invoice_id: toText(row.consolidated_into_invoice_id),
 			unified_number: toText(row.unified_number),
+			unified_issue_date: toText(row.unified_issue_date)?.slice(0, 10) ?? null,
 			unified_state: unifiedStateOf(row),
 			invoice_type: toText(row.invoice_type),
 			document_type: toText(row.document_type),

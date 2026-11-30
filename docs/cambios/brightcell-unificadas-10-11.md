@@ -59,6 +59,11 @@ sobre la factura de origen como sobre cualquier Por Emitir. `assertNoUnified` de
 (`unifiedToResync` → `resyncFromOrigins`, misma transacción; conserva identidad, fecha, OC y glosas). Tests: `contract-changes.spec`
 (orígenes editables, bloqueos por estado, condiciones de facturación), `contract-changes.service.spec` (re-copia antes del commit).
 
+30-11 (Reutter CTR-2026-173): un **upsell** con fecha dentro de un período que va en una unificada ya emitida no bloquea `unified_issued`
+en el contrato secundario. El origen de una unificada emitida cuenta como emitido, la diferencia se cobra prorrateada en una factura por
+emitir y las unificadas se revisan desde el día siguiente a lo emitido. Detalle:
+[`upsell-con-unificada-emitida-30-11.md`](./upsell-con-unificada-emitida-30-11.md).
+
 ## 8 · Rehacer una unificada no pierde lo de la usuaria; las glosas llegan a los orígenes
 
 - Pausar la regla con `undo_pending` y volver a guardarla armaba la unificada con `applyInvoices` (sin herencia). Ahora `runRule`, al unir un
