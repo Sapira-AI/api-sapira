@@ -10,6 +10,7 @@ import { PACT_KIND_LABELS } from './contract-alerts';
 import { indexVariation } from './contract-changes';
 import { ContractChangesService } from './contract-changes.service';
 import { resolveUserId } from './contract-drafts.service';
+import { productAdjustmentSql } from './contract-items';
 import {
 	AUTO_RENEWAL_JOB,
 	autoRenewalSummary,
@@ -196,7 +197,7 @@ export class ContractRenewalsService {
 			WHERE c.holding_id = $1 AND c.deleted_at IS NULL AND ds.derived_status IN ('active', 'pending_renewal', 'expired')
 				AND ci.is_recurring = true AND ci.auto_renew = true AND ci.renewed_by_item_id IS NULL AND ci.churn_date IS NULL
 				AND COALESCE(ci.categoria, '') NOT IN ('CHURN', 'DOWNSELL')
-				AND NOT (ci.related_item_id IS NOT NULL AND COALESCE(ci.categoria, '') = 'UPSELL')
+				AND NOT ${productAdjustmentSql('ci')}
 				AND ci.end_date IS NOT NULL AND ci.end_date <= $3::date
 			ORDER BY ci.contract_id, ci.end_date, ci.id`,
 			[holdingId, iso, noticeLimit(iso, notice)]
@@ -460,7 +461,7 @@ export class ContractRenewalsService {
 			WHERE c.holding_id = $1 AND c.deleted_at IS NULL AND ds.derived_status IN ('active', 'pending_renewal', 'expired')
 				AND ci.is_recurring = true AND ci.renewed_by_item_id IS NULL AND ci.churn_date IS NULL
 				AND COALESCE(ci.categoria, '') NOT IN ('CHURN', 'DOWNSELL')
-				AND NOT (ci.related_item_id IS NOT NULL AND COALESCE(ci.categoria, '') = 'UPSELL')
+				AND NOT ${productAdjustmentSql('ci')}
 				AND ci.end_date IS NOT NULL AND ci.end_date <= $3::date
 			ORDER BY ci.contract_id, ci.end_date, ci.id`,
 			[holdingId, iso, noticeLimit(iso, notice)]

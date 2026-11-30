@@ -131,3 +131,9 @@ contra una base. (4) *Doc:* ayuda `contratos/renovar-y-programar-cambios.md` y l
 - Rebaja sobre un ítem ya renovado con facturas por emitir de su renovación: error encontrado el 16-11, sin corregir (P5 del roadmap).
 - Reajuste de ítems con modelo de precio (ajustar los tramos de la tarifa): fuera de alcance.
 - Prueba de punta a punta de los jobs contra una base (dev o QA): hasta ahora se verificó con tests y con simulaciones de solo lectura.
+
+## 30-11 · La renovación se decide por producto
+
+La marca de renovación automática no se lee en los ajustes y "Automática / Parcial / Manual" cuenta productos; la renovación absorbe los
+ajustes por su vínculo aunque tengan otra cuenta o nombre que su ítem (antes se perdía su valor). Detalle:
+[`renovacion-por-producto-30-11.md`](./renovacion-por-producto-30-11.md).

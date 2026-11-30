@@ -634,6 +634,29 @@ describe('summarizeItems', () => {
 		});
 		expect(summarizeItems([], TODAY, 36).renewal.term_months).toBe(36);
 	});
+
+	it('la renovación se cuenta por producto: un ajuste de aumento no es un ítem más (Aragón CTR-2026-108, 30-11)', () => {
+		// Producto con renovación automática y su ajuste sin la marca: antes "Parcial · 1 de 2"; es 1 de 1 (Automática).
+		expect(
+			summarizeItems(
+				[item({ auto_renew: true, auto_renew_term_months: 12 }), item({ categoria: 'UPSELL', related_item_id: 'root-1', term_months: 3 })],
+				TODAY,
+				null
+			).renewal
+		).toEqual({ auto_renew_items: 1, recurring_items: 1, term_months: 12 });
+		// Solo el ajuste tiene la marca: nada se renueva solo (antes "Parcial · 1 de 2"); es 0 de 1 (Manual).
+		expect(
+			summarizeItems([item(), item({ categoria: 'UPSELL', related_item_id: 'root-1', auto_renew: true })], TODAY, null).renewal
+		).toMatchObject({
+			auto_renew_items: 0,
+			recurring_items: 1,
+		});
+		// Un UPSELL sin ítem relacionado es un producto nuevo: sí cuenta. Parcial genuino: 1 de 2.
+		expect(summarizeItems([item({ auto_renew: true }), item({ categoria: 'UPSELL' })], TODAY, null).renewal).toMatchObject({
+			auto_renew_items: 1,
+			recurring_items: 2,
+		});
+	});
 });
 
 describe('buildConsumption', () => {
