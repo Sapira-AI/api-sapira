@@ -479,6 +479,137 @@ describe('renewal (M3, mismo precio)', () => {
 		expect(ops(plan, 'update_item').map((op) => (op as { item_id: string }).item_id)).toEqual([LICENCIA, 'up-1']);
 		expect(plan.preview.warnings.map((warning) => warning.code)).toEqual(['adjustments_absorbed']);
 	});
+
+	/**
+	 * La renovación se decide por producto (Domi 30-11, soporte SimpliRoute Aragón CTR-2026-108): renovar el ítem absorbe **todos** sus
+	 * ajustes vivos, tengan o no la marca de renovación automática (nacen con ella apagada), y el RENEWAL nace al valor vigente.
+	 */
+	describe('renovación por producto: absorbe los ajustes del ítem aunque no tengan la marca de renovación automática', () => {
+		const adjustment = (overrides: Partial<ReturnType<typeof itemRow>>) =>
+			itemRow({
+				id: 'adj-1',
+				categoria: 'UPSELL',
+				related_item_id: LICENCIA,
+				start_date: '2026-07-01',
+				booking_date: '2026-07-01',
+				term_months: 6,
+				discount_type: null,
+				auto_renew: false,
+				...overrides,
+			});
+		const renew = (items: Array<ReturnType<typeof itemRow>>) =>
+			planChange(
+				context({ items, invoices: [] }),
+				request({ type: 'renewal', items: [{ item_id: LICENCIA }] }, { reason: 'Renovación automática' })
+			);
+		const renewal = (plan: ChangePlan) => inserted(plan).find((item) => item.categoria === 'RENEWAL');
+		const absorbed = (plan: ChangePlan) => ops(plan, 'update_item').map((op) => (op as { item_id: string }).item_id);
+
+		it('Aragón: 6 × 1,056 con un ajuste de precio a 1,21 → RENEWAL 6 × 1,21 (mensual 7,26), con la marca del producto', () => {
+			const plan = renew([
+				itemRow({ quantity: 6, unit_price: 1.056, annual_unit_price: 12.672, monthly_price: 6.34, final_price: 76.03, auto_renew: true }),
+				adjustment({
+					quantity: 6,
+					unit_price: 0.153333,
+					annual_unit_price: 1.84,
+					monthly_price: 0.92,
+					final_price: 5.52,
+					adjustment_kind: 'price',
+					resulting_unit_price: 1.21,
+					resulting_discount_pct: 0,
+				}),
+			]);
+
+			expect(plan.preview.blockers).toEqual([]);
+			expect(inserted(plan)).toHaveLength(1);
+			expect(renewal(plan)).toMatchObject({ quantity: 6, unit_price: 1.21, final_price: 87.12, auto_renew: true, start_date: '2027-01-01' });
+			expect(absorbed(plan)).toEqual([LICENCIA, 'adj-1']);
+		});
+
+		it('ajuste de cantidad (+2) → RENEWAL 12 × 100; una baja de cantidad (−3) → RENEWAL 7 × 100: no revive las unidades dadas de baja', () => {
+			const up = renew([
+				itemRow({ auto_renew: true }),
+				adjustment({ quantity: 2, unit_price: 100, monthly_price: 200, final_price: 1200, adjustment_kind: 'quantity' }),
+			]);
+
+			expect(renewal(up)).toMatchObject({ quantity: 12, unit_price: 100, final_price: 14400 });
+			const down = renew([
+				itemRow({ auto_renew: true }),
+				adjustment({
+					categoria: 'DOWNSELL',
+					quantity: 3,
+					unit_price: -100,
+					monthly_price: -300,
+					final_price: -1800,
+					adjustment_kind: 'quantity',
+				}),
+			]);
+
+			expect(renewal(down)).toMatchObject({ quantity: 7, unit_price: 100, final_price: 8400 });
+			expect(absorbed(down)).toEqual([LICENCIA, 'adj-1']);
+		});
+
+		it('ajuste de precio y cantidad (10 × 100 → 12 × 110) más una baja posterior de 1 unidad → RENEWAL 11 × 110', () => {
+			const plan = renew([
+				itemRow({ auto_renew: true }),
+				adjustment({
+					quantity: 2,
+					unit_price: 160,
+					monthly_price: 320,
+					final_price: 1920,
+					adjustment_kind: 'price_and_quantity',
+					resulting_unit_price: 110,
+					resulting_discount_pct: 0,
+				}),
+				adjustment({
+					id: 'adj-2',
+					categoria: 'DOWNSELL',
+					quantity: 1,
+					unit_price: -110,
+					monthly_price: -110,
+					final_price: -330,
+					start_date: '2026-10-01',
+					booking_date: '2026-10-01',
+					adjustment_kind: 'quantity',
+				}),
+			]);
+
+			expect(renewal(plan)).toMatchObject({ quantity: 11, unit_price: 110, final_price: 14520 });
+			expect(absorbed(plan)).toEqual([LICENCIA, 'adj-1', 'adj-2']);
+		});
+
+		it('un ajuste con otra cuenta que su ítem (SimpliRoute CTR-2026-61) no se pierde: su valor entra en el RENEWAL y la vista previa lo avisa', () => {
+			const plan = renew([
+				itemRow({ account: 'Colombia', auto_renew: true }),
+				adjustment({ account: 'Panama y Barbados', quantity: 30, unit_price: 150, monthly_price: 4500, final_price: 27000 }),
+			]);
+
+			// Antes: RENEWAL 10 × 100 (el ajuste quedaba absorbido sin sumar sus 4.500 al mes).
+			expect(renewal(plan)).toMatchObject({ quantity: 40, account: 'Colombia', final_price: 66000 });
+			expect(Number(renewal(plan)?.quantity) * Number(renewal(plan)?.unit_price)).toBeCloseTo(5500, 2);
+			expect(absorbed(plan)).toEqual([LICENCIA, 'adj-1']);
+			expect(plan.preview.warnings.find((warning) => warning.code === 'adjustment_other_account')?.message).toBe(
+				'La renovación de "Licencia" (cuenta Colombia) incluye 1 ajuste(s) registrado(s) con otra cuenta o nombre: Licencia · Panama y Barbados (UPSELL 30 × 150,00). Su valor queda dentro de este producto; si corresponde a otro, corrígelo antes de renovar'
+			);
+		});
+
+		it('un ajuste con otro nombre que su ítem (dato heredado "… (Downsell)") también se valoriza con él: 10 − 2 = 8 × 100, nunca un mensual negativo', () => {
+			const plan = renew([
+				itemRow({ auto_renew: true }),
+				adjustment({
+					categoria: 'DOWNSELL',
+					product_name: 'Licencia (Downsell)',
+					quantity: 2,
+					unit_price: -100,
+					monthly_price: -200,
+					final_price: -1200,
+				}),
+			]);
+
+			expect(renewal(plan)).toMatchObject({ quantity: 8, unit_price: 100, final_price: 9600 });
+			expect(plan.preview.warnings.map((warning) => warning.code)).toContain('adjustment_other_account');
+		});
+	});
 });
 
 describe('item_add (M1 alta)', () => {

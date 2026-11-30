@@ -51,7 +51,15 @@ import { type CatalogPrice, catalogPriceErrors } from './catalog-prices';
 import { priceStandardLine, UNIFIED_INVOICE_TYPE } from './consumption';
 import { creditNotePendingEmission, ISSUED_STATUSES, PENDING_STATUS } from './contract-360';
 import { cleanPaymentTerms, ContractDraftsService, isWholeContractRate, METERED_ADVANCE_MESSAGE } from './contract-drafts.service';
-import { type AdjustmentKind, buildItemGroups, type ContractItem, deriveItemStatus, type ItemGroup, type PendingInvoiceLine } from './contract-items';
+import {
+	type AdjustmentKind,
+	buildItemGroups,
+	type ContractItem,
+	deriveItemStatus,
+	isProductAdjustment,
+	type ItemGroup,
+	type PendingInvoiceLine,
+} from './contract-items';
 import { type ContractDerivedStatus, deriveContractStatus, isItemPausedOn, type StatusPause } from './contract-status';
 import {
 	CHANGE_TYPES,
@@ -4165,7 +4173,27 @@ export function planRenewal(ctx: ChangeContext, req: ContractChangeRequestDto, o
 			p.touchRsm(start);
 			p.removeItemFromInvoices(after, start, 'renovación');
 		}
-		const group = buildItemGroups([item, ...children], item.end_date)[0];
+		// Valor vigente del producto = el ítem y **todos** los ajustes que la renovación absorbe, por su vínculo. `buildItemGroups` agrupa
+		// por nombre y cuenta: un ajuste con otra cuenta u otro nombre que su ítem (cuenta corregida a mano, dato heredado) caía en otro
+		// grupo y la renovación lo absorbía sin sumar su valor (SimpliRoute CTR-2026-61, 30-11: 30 × 155.800 al mes). Se valorizan juntos.
+		const foreign = children.filter(
+			(child) => (child.product_name || '—') !== (item.product_name || '—') || (child.account || '').trim() !== (item.account || '').trim()
+		);
+		const group = buildItemGroups(
+			[item, ...children.map((child) => ({ ...child, product_name: item.product_name, account: item.account }))],
+			item.end_date
+		)[0];
+
+		if (foreign.length)
+			p.warn(
+				'adjustment_other_account',
+				`La renovación de "${item.product_name}"${item.account?.trim() ? ` (cuenta ${item.account.trim()})` : ''} incluye ${foreign.length} ajuste(s) registrado(s) con otra cuenta o nombre: ${foreign
+					.map(
+						(child) =>
+							`${child.product_name ?? 'Producto'}${child.account?.trim() ? ` · ${child.account.trim()}` : ''} (${child.categoria} ${num(child.quantity)} × ${money(num(child.unit_price ?? num(child.annual_unit_price) / 12))})`
+					)
+					.join('; ')}. Su valor queda dentro de este producto; si corresponde a otro, corrígelo antes de renovar`
+			);
 		const quantity = group?.quantity ?? num(item.quantity);
 		const mrr = group?.mrr ?? itemMonthly(item);
 		// Valor vigente con que nace el RENEWAL: el precio del producto como dato (29-11). Con ajustes absorbidos, el que dejó el último
@@ -6855,7 +6883,10 @@ export function planBillingConditions(ctx: ChangeContext, req: ContractChangeReq
 			);
 	}
 	// Auto-renovación (§9.3.5): `auto_renew` de los ítems recurrentes vivos (sin baja ni renovación); apagado, el job no los propone.
-	const autoRenewItems = has('auto_renew') ? liveRecurring(ctx.items).filter((item) => item.auto_renew !== change.auto_renew) : [];
+	// Por producto (30-11): la marca no se lee ni se escribe en los ajustes de aumento, que se renuevan dentro de su producto.
+	const autoRenewItems = has('auto_renew')
+		? liveRecurring(ctx.items).filter((item) => !isProductAdjustment(item) && item.auto_renew !== change.auto_renew)
+		: [];
 
 	for (const item of autoRenewItems) {
 		p.ops.push({ kind: 'update_item', item_id: item.id, set: { auto_renew: change.auto_renew! } });

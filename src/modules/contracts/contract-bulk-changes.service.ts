@@ -6,6 +6,7 @@ import { holdingTimezone } from '@/core/utils/holding-preferences';
 import { todayFor } from './business-date';
 import { type ChangeContext, type ChangeItemRow } from './contract-changes';
 import { ContractChangesService } from './contract-changes.service';
+import { productAdjustmentSql } from './contract-items';
 import { ContractScheduledChangesService } from './contract-scheduled-changes.service';
 import { hasPriceModel } from './scheduled-changes';
 
@@ -350,17 +351,19 @@ export class ContractBulkChangesService {
 
 	private async autoRenewRows(dto: BulkAutoRenewDto, holdingId: string): Promise<BulkAutoRenewRow[]> {
 		const ids = [...new Set(dto.ids)];
+		// Por producto (30-11): los ajustes de aumento no cuentan ni se encienden; se renuevan dentro de su producto.
+		const adjustment = productAdjustmentSql('ci');
 		const rows = (await this.dataSource.query(
 			`SELECT c.id, c.contract_number, c.status, cl.name_commercial AS client_name,
 				(SELECT COUNT(*) FROM contract_items ci WHERE ci.contract_id = c.id AND ci.is_recurring = true AND ci.churn_date IS NULL
-					AND ci.renewed_by_item_id IS NULL AND COALESCE(ci.categoria, '') NOT IN ('CHURN', 'DOWNSELL'))::int AS live_items,
+					AND ci.renewed_by_item_id IS NULL AND COALESCE(ci.categoria, '') NOT IN ('CHURN', 'DOWNSELL') AND NOT ${adjustment})::int AS live_items,
 				(SELECT COUNT(*) FROM contract_items ci WHERE ci.contract_id = c.id AND ci.is_recurring = true AND ci.churn_date IS NULL
-					AND ci.renewed_by_item_id IS NULL AND COALESCE(ci.categoria, '') NOT IN ('CHURN', 'DOWNSELL')
+					AND ci.renewed_by_item_id IS NULL AND COALESCE(ci.categoria, '') NOT IN ('CHURN', 'DOWNSELL') AND NOT ${adjustment}
 					AND COALESCE(ci.auto_renew, false) IS DISTINCT FROM $3::boolean)::int AS items_to_change,
 				(SELECT COUNT(*) FROM contract_items ci WHERE ci.contract_id = c.id AND ci.is_recurring = true AND ci.churn_date IS NULL
-					AND ci.renewed_by_item_id IS NULL AND COALESCE(ci.categoria, '') NOT IN ('CHURN', 'DOWNSELL') AND ci.auto_renew = true)::int AS items_on,
+					AND ci.renewed_by_item_id IS NULL AND COALESCE(ci.categoria, '') NOT IN ('CHURN', 'DOWNSELL') AND NOT ${adjustment} AND ci.auto_renew = true)::int AS items_on,
 				(SELECT MIN(ci.end_date)::text FROM contract_items ci WHERE ci.contract_id = c.id AND ci.is_recurring = true AND ci.churn_date IS NULL
-					AND ci.renewed_by_item_id IS NULL AND COALESCE(ci.categoria, '') NOT IN ('CHURN', 'DOWNSELL')) AS end_date
+					AND ci.renewed_by_item_id IS NULL AND COALESCE(ci.categoria, '') NOT IN ('CHURN', 'DOWNSELL') AND NOT ${adjustment}) AS end_date
 			FROM contracts c LEFT JOIN clients cl ON cl.id = c.client_id
 			WHERE c.id = ANY($1::uuid[]) AND c.holding_id = $2 AND c.deleted_at IS NULL`,
 			[ids, holdingId, dto.auto_renew]

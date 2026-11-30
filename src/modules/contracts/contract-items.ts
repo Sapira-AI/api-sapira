@@ -198,6 +198,19 @@ type GroupableItem = Pick<
 	Partial<Pick<ContractItem, 'renews_item_id' | 'adjustment_kind'>>;
 
 const num = (value: unknown) => Number(value) || 0;
+
+/**
+ * Ajuste de aumento de un producto del contrato: UPSELL con ítem relacionado. No es un producto: la renovación se decide **por producto**
+ * (Domi 30-11, Aragón CTR-2026-108) y el ajuste sigue a la del suyo, que lo absorbe. Por eso la marca `auto_renew` no se lee en los ajustes
+ * (nacen con ella apagada o heredada según el camino) ni cuentan como un ítem más en "Automática / Parcial / Manual". Un UPSELL sin ítem
+ * relacionado es un producto nuevo y sí cuenta; los ajustes de baja (DOWNSELL, CHURN) ya quedan fuera por categoría.
+ */
+export const isProductAdjustment = (item: { categoria?: string | null; related_item_id?: string | null }) =>
+	item.categoria === 'UPSELL' && Boolean(item.related_item_id);
+
+/** La misma regla en SQL, sobre el alias de `contract_items` que se indique. */
+export const productAdjustmentSql = (alias: string) => `(${alias}.related_item_id IS NOT NULL AND COALESCE(${alias}.categoria, '') = 'UPSELL')`;
+
 /** Ajuste (delta) = categoría UPSELL, DOWNSELL o el espejo CHURN de una baja total. */
 const isDelta = (item: GroupableItem) => item.categoria === 'UPSELL' || item.categoria === 'DOWNSELL' || item.categoria === 'CHURN';
 /** Vigente = sin churn ya efectivo y sin fin pasado (mismo criterio que ContractItemsSummary). */

@@ -26,6 +26,7 @@ import {
 	type ItemGroup,
 	type PendingInvoiceLine,
 	type PricedContractItem,
+	productAdjustmentSql,
 	toAdjustmentKind,
 } from './contract-items';
 import { loadItemPauses, loadOpenRenewalProposals, loadRenewalReminder } from './contract-renewals';
@@ -405,11 +406,13 @@ export class ContractsService {
 			where.push(isTrue(filters.multicompany!) ? `c.requires_multicompany_billing IS TRUE` : `c.requires_multicompany_billing IS NOT TRUE`);
 		if (has(filters.multicurrency))
 			where.push(isTrue(filters.multicurrency!) ? `c.requires_multicurrency_billing IS TRUE` : `c.requires_multicurrency_billing IS NOT TRUE`);
-		// Renovación automática (Domi 13-11): la marca vive en los ítems; cuenta si algún recurrente vigente (sin baja ni renovación) la tiene.
+		// Renovación automática (Domi 13-11): la marca vive en los ítems; cuenta si algún producto recurrente vigente (sin baja ni renovación)
+		// la tiene. Los ajustes no cuentan (30-11): su marca no se lee, se renuevan dentro de su producto.
 		if (has(filters.autoRenew))
 			where.push(
 				`${isTrue(filters.autoRenew!) ? '' : 'NOT '}EXISTS (SELECT 1 FROM contract_items ar WHERE ar.contract_id = c.id AND ar.is_recurring = true
-					AND ar.auto_renew = true AND ar.churn_date IS NULL AND ar.renewed_by_item_id IS NULL AND COALESCE(ar.categoria, '') NOT IN ('CHURN', 'DOWNSELL'))`
+					AND ar.auto_renew = true AND ar.churn_date IS NULL AND ar.renewed_by_item_id IS NULL AND COALESCE(ar.categoria, '') NOT IN ('CHURN', 'DOWNSELL')
+					AND NOT ${productAdjustmentSql('ar')})`
 			);
 		if (has(filters.requiresReferences))
 			where.push(

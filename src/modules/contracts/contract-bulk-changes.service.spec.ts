@@ -55,6 +55,7 @@ const build = (autoRenewRows: Array<Record<string, unknown>> = []) => {
 		changes,
 		create,
 		contexts,
+		dataSource: dataSource as unknown as { query: jest.Mock },
 	};
 };
 const change = { trigger: 'on_date' as const, effective_date: '2026-12-01', kind: 'percent_uplift' as const, value: 5 };
@@ -200,7 +201,7 @@ describe('renovación automática en lote', () => {
 	];
 
 	it('enciende con el cambio billing_conditions de cada contrato que cambia; los demás se omiten con su motivo', async () => {
-		const { service, changes } = build(rows);
+		const { service, changes, dataSource } = build(rows);
 		const preview = await service.previewAutoRenew({ ids: [ACTIVE, ENDED, DRAFT], auto_renew: true }, HOLDING);
 
 		expect(preview.data.map((row) => [row.contract_number, row.can_apply, row.skip_reason])).toEqual([
@@ -210,6 +211,10 @@ describe('renovación automática en lote', () => {
 		]);
 		expect(preview.data.map((row) => row.current)).toEqual(['off', 'on', 'off']);
 		expect(changes.apply).not.toHaveBeenCalled();
+		// Por producto (30-11): los cuatro conteos dejan fuera los ajustes de aumento, que se renuevan dentro de su producto.
+		const [countsSql] = dataSource.query.mock.calls.map(([sql]) => String(sql)).filter((sql) => sql.includes('live_items'));
+
+		expect(countsSql.match(/AND NOT \(ci\.related_item_id IS NOT NULL AND COALESCE\(ci\.categoria, ''\) = 'UPSELL'\)/g)).toHaveLength(4);
 		const result = await service.applyAutoRenew({ ids: [ACTIVE, ENDED, DRAFT], auto_renew: true }, HOLDING, 'auth-1', today);
 
 		expect(result.updated).toEqual([{ id: ACTIVE, contract_number: 'CTR-1', items_changed: 2 }]);

@@ -354,6 +354,23 @@ describe('estado derivado Pausado (§9.3.3)', () => {
 // ------------------------------------------------------------------ auto-renovación (§9.3.5)
 
 describe('billing_conditions.auto_renew y confirmar una propuesta (§9.3.5)', () => {
+	it('enciende o apaga productos: la marca no se escribe en los ajustes de aumento, que se renuevan dentro de su producto (30-11)', () => {
+		const ajuste = itemRow({ id: 'adj-1', categoria: 'UPSELL', related_item_id: LICENCIA, quantity: 2, monthly_price: 200, auto_renew: false });
+		const plan = planChange(
+			context({ items: [itemRow({ auto_renew: false }), ajuste, soporteRow({ auto_renew: true })] }),
+			request({ type: 'billing_conditions', auto_renew: true })
+		);
+
+		expect(ops(plan, 'update_item')).toEqual([{ kind: 'update_item', item_id: LICENCIA, set: { auto_renew: true } }]);
+		// Todos los productos ya la tienen y solo el ajuste difiere: no hay nada que cambiar.
+		expect(() =>
+			planChange(
+				context({ items: [itemRow({ auto_renew: true }), ajuste, soporteRow({ auto_renew: true })] }),
+				request({ type: 'billing_conditions', auto_renew: true })
+			)
+		).toThrow();
+	});
+
 	it('auto_renew enciende o apaga los recurrentes vivos que difieren (CONDITIONS_UPDATED); sin diferencias → 400', () => {
 		const plan = planChange(
 			context({ items: [itemRow({ auto_renew: true }), soporteRow({ auto_renew: false })] }),
