@@ -229,7 +229,7 @@ export class Contract360Service {
 			this.loadFxRates(contract.id, holdingId),
 			this.dataSource.query<Row[]>(
 				`SELECT ci.is_recurring, ci.categoria, ci.churn_date::text AS churn_date, ci.start_date::text AS start_date,
-					ci.end_date::text AS end_date, ci.renewed_by_item_id, ci.auto_renew, ci.auto_renew_term_months, ci.term_months,
+					ci.end_date::text AS end_date, ci.renewed_by_item_id, ci.related_item_id, ci.auto_renew, ci.auto_renew_term_months, ci.term_months,
 					ci.billing_frequency, ci.billing_method, p.quantity_type AS price_quantity_type
 				FROM contract_items ci
 				JOIN contracts c ON c.id = ci.contract_id
@@ -254,6 +254,7 @@ export class Contract360Service {
 			start_date: toText(row.start_date),
 			end_date: toText(row.end_date),
 			renewed_by_item_id: toText(row.renewed_by_item_id),
+			related_item_id: toText(row.related_item_id),
 			auto_renew: row.auto_renew === true,
 			auto_renew_term_months: toNullableNumber(row.auto_renew_term_months),
 			term_months: toNullableNumber(row.term_months),

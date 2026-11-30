@@ -42,3 +42,10 @@ suman +193,60 (12 unidades); octubre emitido intacto; evento UPSELL `quantity` +
   1263 tests en verde.
 - **Qué doc cambia.** Esta nota; `spec-modificaciones-contrato-v2.md` (blockers) y `mapa-v2-contratos.md` (`item_change`); centro de ayuda
   (Contratos › cambios de precio y cantidad).
+
+## 30-11 · También cuando el período emitido va en una unificada (contrato secundario)
+
+Reutter CTR-2026-173: en un contrato secundario la factura de origen de una unificada emitida queda Por Emitir inactiva y el upsell no la
+reconocía como emitida, así que bloqueaba `unified_issued`. Ahora cuenta como emitida, y con "en la próxima factura" el proporcional va a
+la Por Emitir cuya línea actualiza el mismo cambio aunque su emisión ya haya pasado. Detalle:
+[`upsell-con-unificada-emitida-30-11.md`](./upsell-con-unificada-emitida-30-11.md).

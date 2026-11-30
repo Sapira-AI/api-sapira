@@ -6,6 +6,7 @@
  * Los mensajes son para la usuaria: español neutro, sin nombres de columnas y "ERP" (nunca el nombre del proveedor).
  */
 import { diffDays } from './billing-engine';
+import { isProductAdjustment } from './contract-items';
 
 import type { ContractDerivedStatus } from './contract-status';
 import type { PricedSubline, PriceSpec } from './pricing-engine';
@@ -1476,6 +1477,8 @@ export interface FactsItem {
 	start_date: string | null;
 	end_date: string | null;
 	renewed_by_item_id: string | null;
+	/** Ítem del que cuelga (ajustes): con categoría UPSELL lo marca como ajuste de un producto, que no se cuenta en la renovación. */
+	related_item_id?: string | null;
 	auto_renew: boolean;
 	auto_renew_term_months: number | null;
 	term_months: number | null;
@@ -1486,12 +1489,17 @@ export interface FactsItem {
 /**
  * Renovación y facturación del contrato desde sus ítems. Mismo universo que el estado mostrado: ítems recurrentes que
  * no son ajustes de baja ni tienen churn. "Vigentes" = sin renovar y sin terminar hoy.
+ *
+ * La renovación se cuenta **por producto** (Domi 30-11): `recurring_items` y `auto_renew_items` dejan fuera los ajustes de aumento
+ * (`isProductAdjustment`), que no se renuevan solos sino dentro de la renovación de su producto. Antes un producto con renovación
+ * automática y un ajuste mostraba "Parcial · 1 de 2 ítems" (Aragón CTR-2026-108), aunque se renovaba completo.
  */
 export function summarizeItems(items: FactsItem[], today: string, contractTerm: number | null) {
 	const considered = items.filter((item) => item.is_recurring && !['CHURN', 'DOWNSELL'].includes(item.categoria ?? '') && !item.churn_date);
 	const live = considered.filter((item) => !item.renewed_by_item_id && (item.end_date === null || item.end_date >= today));
 	const active = live.filter((item) => !item.start_date || item.start_date <= today);
-	const autoRenew = live.filter((item) => item.auto_renew);
+	const products = live.filter((item) => !isProductAdjustment(item));
+	const autoRenew = products.filter((item) => item.auto_renew);
 	const billingSource = active.length ? active : live.length ? live : considered.length ? considered : items;
 	const overdue = considered
 		.filter((item) => item.end_date !== null && item.end_date < today && !item.renewed_by_item_id)
@@ -1501,9 +1509,11 @@ export function summarizeItems(items: FactsItem[], today: string, contractTerm: 
 	return {
 		renewal: {
 			auto_renew_items: autoRenew.length,
-			recurring_items: live.length,
+			recurring_items: products.length,
 			term_months:
-				mostCommon(autoRenew.map((item) => item.auto_renew_term_months)) ?? mostCommon(live.map((item) => item.term_months)) ?? contractTerm,
+				mostCommon(autoRenew.map((item) => item.auto_renew_term_months)) ??
+				mostCommon(products.map((item) => item.term_months)) ??
+				contractTerm,
 		},
 		frequency: mostCommon(billingSource.map((item) => item.billing_frequency)),
 		method: mostCommon(billingSource.map((item) => item.billing_method)),
