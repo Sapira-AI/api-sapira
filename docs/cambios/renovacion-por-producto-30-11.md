@@ -4,7 +4,7 @@ Origen: soporte SimpliRoute del 30-11, **Aragón CTR-2026-108**. La ficha "Renov
 El resto se renueva a mano" en un contrato de renovación automática: PATHFINDER+ 6 × 1,056 con renovación automática y su ajuste de
 precio (reajuste del 15 %, 6 × 0,153333, precio resultante 1,21) sin la marca. Era el pendiente D11 del roadmap.
 
-Construido el 30-11 en `domi` (API y front). Sin cambios de esquema ni de datos.
+Construido el 30-11 y desplegado en QA y en producción el mismo día (API v0.0.177, front v0.1.114). Sin cambios de esquema ni de datos.
 
 ## La regla
 
@@ -77,9 +77,18 @@ no se muestra en un ajuste).
 
 ## Lo que no resuelve el código
 
-- **CTR-2026-61 se renueva el 01-12 a las 06:00 con el código anterior** (decisión de Domi 30-11: lo ve soporte). Queda sin los 30
-  vehículos: soporte los agrega en la renovación de "Panama y Barbados" desde el 01-01-2027, antes de la factura de enero (se emite el
-  01-02-2027). CTR-2026-55 se renueva sin las 6 unidades bonificadas.
+Desplegado en QA y en producción el 30-11 (API v0.0.177, front v0.1.114), antes del job de renovación del 01-12: las renovaciones de fin
+de año ya corren con este código.
+
+- **CTR-2026-61 no queda resuelto con el fix.** El valor ya no se pierde del contrato (el producto de Colombia se renueva como
+  383,47 × 133.493,24 y el mensual queda en 55.079.612 COP), pero ese producto **se cobra por consumo** (Por unidad, 131.600 por
+  vehículo): al registrar el consumo de cada mes la factura sale consumo × 131.600 y los 30 vehículos de "Panama y Barbados" no se cobran.
+  La salida limpia es colgar el ajuste del producto de su cuenta antes de la renovación (sale 40 × 155.800 y Colombia no cambia); si no,
+  soporte corrige después las dos cosas (Colombia a 353,47 × 131.600 y +30 × 155.800 en Panamá desde el 01-01-2027), antes de la factura
+  de enero (se emite el 01-02-2027). Roadmap, bloque 13, S3.
+- **Regla general pendiente (S10 del roadmap):** un ajuste de monto fijo absorbido por un producto por consumo entra al mensual pero no a la factura.
+  Hoy solo CTR-2026-61 lo tiene.
+- CTR-2026-55 se renueva con las 6 unidades bonificadas dentro del producto: 14 × 11,257143 = 157,60, el mismo monto que 8 × 19,70.
 - Con el fix, un ajuste de otra cuenta queda **dentro del producto del que cuelga** (decisión de Domi 30-11: que nunca se pierda valor).
   Si pertenece a otro producto, hay que corregir el dato: hoy la pantalla no permite mover un ajuste a otro producto, y corregir la cuenta
   de un ajuste no cambia de qué producto cuelga (así se llegó al caso de CTR-2026-61). Pendiente en el roadmap, bloque 13.

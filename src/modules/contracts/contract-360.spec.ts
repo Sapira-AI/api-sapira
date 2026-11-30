@@ -1016,6 +1016,46 @@ describe('Contract360Service', () => {
 		{ purpose: 'company', from_currency: 'CLF', to_currency: 'CLP', rate: '37500', period_start: null, period_end: null },
 	];
 
+	it('próxima factura unificada de otro contrato (Reutter 30-11): el monto y la moneda son los de las líneas de este contrato, no los del encabezado', async () => {
+		const { service, query } = build((sql) => {
+			if (sql.includes('FROM contracts c') && sql.includes('documents_count')) return [contextRow({ fx_invoice_policy: 'spot' })];
+			if (sql.includes('FROM invoices i') && sql.includes('references_count'))
+				return [
+					{
+						id: 'uni-11',
+						status: 'Por Emitir',
+						document_type: 'FACTURA',
+						invoice_type: 'Unificada',
+						is_active: true,
+						issue_date: '2026-11-27',
+						// Encabezado de la unificada: en moneda de factura y con las líneas de los dos contratos.
+						contract_currency: 'CLP',
+						invoice_currency: 'CLP',
+						amount_contract_currency: '673022.86',
+						amount_invoice_currency: '673022.86',
+						own_subtotal: '14.52',
+						own_currency: 'CLF',
+						own_subtotal_invoice: '601407.07',
+						references_count: '0',
+					},
+				];
+
+			return [];
+		});
+		const result = await service.overview(CONTRACT_ID, 'h-1', asOf);
+
+		expect(result.next_invoice).toMatchObject({
+			id: 'uni-11',
+			amount_contract_ccy: 14.52,
+			contract_currency: 'CLF',
+			amount_invoice_ccy: 601407.07,
+			invoice_currency: 'CLP',
+		});
+		const sql = query.mock.calls.map(([text]) => String(text)).find((text) => text.includes('own_subtotal_invoice'));
+
+		expect(sql).toContain('MAX(ii.contract_currency) AS own_currency');
+	});
+
 	it('overview acota cada consulta al contrato y al holding y arma la respuesta', async () => {
 		const { service, query, contracts } = build((sql) => {
 			if (sql.includes('FROM contracts c') && sql.includes('documents_count'))

@@ -230,6 +230,26 @@ describe('buildItemGroups (ítem madre)', () => {
 		expect(group.next_invoice).toEqual({ id: 'pe-1', issue_date: '2026-10-01', amount: 30.03, matches: true });
 	});
 
+	it('next_period_start: el inicio del próximo período por emitir que aún no empieza, no la emisión de la factura (Reutter 30-11)', () => {
+		// Hoy 28-09. La factura de octubre está reprogramada al 23-10: el próximo período parte el 01-10, no el 23-10.
+		const [reprogramada] = buildItemGroups([item({ id: 'base' })], today, [
+			{ invoice_id: 'pe-11', issue_date: '2026-11-01', contract_item_id: 'base', subtotal: 20, period_start: '2026-11-01' },
+			{ invoice_id: 'pe-10', issue_date: '2026-10-23', contract_item_id: 'base', subtotal: 20, period_start: '2026-10-01' },
+		]);
+
+		expect(reprogramada.next_invoice?.issue_date).toBe('2026-10-23');
+		expect(reprogramada.next_period_start).toBe('2026-10-01');
+		// Mes vencido: la próxima factura (01-10) cobra septiembre, que ya empezó; el próximo período que no empieza es octubre.
+		const [vencido] = buildItemGroups([item({ id: 'base' })], today, [
+			{ invoice_id: 'pe-09', issue_date: '2026-10-01', contract_item_id: 'base', subtotal: 20, period_start: '2026-09-01' },
+			{ invoice_id: 'pe-10', issue_date: '2026-11-01', contract_item_id: 'base', subtotal: 20, period_start: '2026-10-01' },
+		]);
+
+		expect(vencido.next_period_start).toBe('2026-10-01');
+		// Sin períodos por emitir que empiecen después de hoy: null.
+		expect(buildItemGroups([item({ id: 'base' })], today, [])[0].next_period_start).toBeNull();
+	});
+
 	it('marca que la próxima factura no coincide si difiere más de 0,05', () => {
 		const [group] = buildItemGroups([item({ id: 'base', billing_period_price: 30 })], today, [
 			{ invoice_id: 'pe-1', issue_date: '2026-10-01', contract_item_id: 'base', subtotal: 30.1 },
