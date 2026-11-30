@@ -64,7 +64,9 @@ El ajuste guardaba `final_price = ΔMRR × meses`, con el ΔMRR a 2 decimales. 6
   de desvíos del Contrato 360 (`GET /contracts/:id/invoices/deviations`), Reorganizar (`contract-invoice-reorganize.service.ts`) y la
   anulación (`invoice-void`). `planItemChange` lo usan todo cambio de precio o cantidad, los cambios programados y el lote.
 - **Datos**: no se migra nada. Los avisos se calculan al leer.
-- **Aragón**: el ajuste guardado vale 11,04 y el contrato 87,07; la factura está bien (87,12). Con este código el aviso de la factura
-  baja de +11,09 a +0,05 y desaparece cuando el valor guardado se corrija (11,09 y 87,12). Corregirlo necesita OK de Domi.
+- **Aragón**: el ajuste había guardado 11,04 y el contrato 87,07; la factura estaba bien (87,12). Con OK de Domi se corrigió el dato el
+  29-11 (ajuste `price` / `final_price` 11,09 y contrato `total_value` 87,12; respaldo en
+  `sapira_backups.aragon_ctr_2026_108_valor_ajuste_20261129_items` y `…_contract`). Verificado en solo lectura: valor total = Σ ítems =
+  Σ facturas = 87,12 y la factura no marca desvío.
 - **Lo que no cubre**: un contrato con facturación mensual y precios con más de 2 decimales puede acumular centavos en la última
   factura del período del producto (el plan deja el residuo en la última cuota; la línea única no). Se ve como un aviso de centavos.

@@ -1145,6 +1145,16 @@ describe('reajuste programado: base del % y línea única (soporte SimpliRoute 2
 			resulting_discount_pct: 0,
 		});
 		expect(plan.event).toMatchObject({ type: 'UPSELL', subtype: 'price_step', amount_delta: 0.92 });
+		// La vista previa lo dice por producto, con el precio como dato (no MRR ÷ cantidad).
+		expect(plan.preview.product_changes).toMatchObject([
+			{
+				item_id: LICENCIA,
+				kind: 'price',
+				categoria: 'UPSELL',
+				before: { quantity: 6, unit_price: 1.056, discount_pct: 0, net_unit_price: 1.056, mrr: 6.34 },
+				after: { quantity: 6, unit_price: 1.21, discount_pct: 0, net_unit_price: 1.21, mrr: 7.26 },
+			},
+		]);
 	});
 
 	it('una sola línea en la factura: la del producto pasa a 6 × 1,21 = 7,26 (cantidad × unitario = subtotal); no entra una línea del ajuste', () => {
