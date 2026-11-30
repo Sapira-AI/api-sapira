@@ -42,6 +42,9 @@ UF 14,52 del secundario (FAC 027913) al principal: 69 − 14,52 = 54,48 en los d
   contrato de su ítem. Producción (lectura del 30-11): **19 líneas en 16 unificadas de SimpliRoute** (una de ellas cancelada), todas del
   sistema anterior. Respaldo en `sapira_backups.invoice_items_contract_id_1792550000000`; solo escribe esa columna, con la marca
   `sapira.writer = 'api'` para que el trigger heredado no la devuelva al contrato del encabezado. `down()` la restaura.
+- **Aplicada el 30-11** (OK de Domi): en QA sin efecto (no tiene unificadas del sistema anterior) y en producción las 19 líneas.
+  Verificado en solo lectura: las 19 con el contrato de su ítem, el resto de cada línea y el encabezado de su factura idénticos,
+  ninguna línea por corregir y 19 filas en el respaldo. CTR-2026-173 suma UF 87,12 y CTR-2026-173-WSP USD 828, igual a su valor total.
 - **Efecto estimado antes de aplicar** (misma consulta de la alerta, solo lectura): 18 contratos cambian su suma; **12 quedan
   cuadrados** (entre ellos CTR-2026-173 y CTR-2026-173-WSP, CTR-2026-125-GLP/-PATH, CTR-2026-150/-151, CTR-2026-156, CTR-2026-57,
   CTR-2026-72/-74, CTR-2026-86 y CTR-2026-Tercerizado) y 6 conservan una diferencia propia, ahora sin el monto ajeno
