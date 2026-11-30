@@ -898,8 +898,16 @@ export class ContractsService {
 					WHERE i.contract_id = c.id AND i.holding_id = $2 AND i.is_active = true AND i.status = 'Por Emitir'
 						-- Una unificada o consolidada spot multimoneda no tiene encabezado hasta emitir (spec multimoneda §7): no es un descuadre (Domi 22-10).
 						AND NOT (i.amount_contract_currency IS NULL AND i.invoice_type IN ('Unificada', 'Consolidada'))
-						AND ABS(COALESCE(i.amount_contract_currency, 0)
-							- COALESCE((SELECT SUM(ii.subtotal_contract_currency) FROM invoice_items ii WHERE ii.invoice_id = i.id), 0)) > 0.01
+						-- Unificada (30-11): su encabezado está en moneda de factura y sus líneas en la moneda de cada contrato; se comparan en moneda de
+						-- factura y solo si ya está valorizada (tolerancia de 1 por el redondeo por línea). El resto, en moneda del contrato.
+						AND CASE WHEN i.invoice_type = 'Unificada' THEN
+								i.amount_invoice_currency IS NOT NULL
+								AND NOT EXISTS (SELECT 1 FROM invoice_items ii WHERE ii.invoice_id = i.id AND ii.subtotal_invoice_currency IS NULL)
+								AND ABS(i.amount_invoice_currency
+									- COALESCE((SELECT SUM(ii.subtotal_invoice_currency) FROM invoice_items ii WHERE ii.invoice_id = i.id), 0)) > 1
+							ELSE ABS(COALESCE(i.amount_contract_currency, 0)
+								- COALESCE((SELECT SUM(ii.subtotal_contract_currency) FROM invoice_items ii WHERE ii.invoice_id = i.id), 0)) > 0.01
+							END
 				) AS header_vs_lines,
 				(SELECT COUNT(*) FROM invoices i
 					WHERE i.contract_id = c.id AND i.holding_id = $2 AND i.is_active = true AND i.status = 'Por Emitir'
@@ -1062,7 +1070,8 @@ export class ContractsService {
 				[contract.id, holdingId]
 			),
 			this.dataSource.query<Row[]>(
-				`SELECT ii.invoice_id, i.issue_date::text AS issue_date, ii.contract_item_id, ii.subtotal_contract_currency AS subtotal
+				`SELECT ii.invoice_id, i.issue_date::text AS issue_date, ii.contract_item_id, ii.subtotal_contract_currency AS subtotal,
+					ii.billing_period_start::text AS period_start
 				FROM invoice_items ii
 				JOIN invoices i ON i.id = ii.invoice_id
 				WHERE i.contract_id = $1 AND i.holding_id = $2 AND i.is_active = true AND i.status = 'Por Emitir'
@@ -1139,6 +1148,7 @@ export class ContractsService {
 			issue_date: toText(line.issue_date),
 			contract_item_id: line.contract_item_id as string,
 			subtotal: toNumber(line.subtotal),
+			period_start: toText(line.period_start),
 		}));
 
 		return { items, groups: buildItemGroups(items, today, pendingLines, (item) => item) };
@@ -1326,8 +1336,12 @@ export class ContractsService {
 	 * factura y las del contrato vinculadas), los ajustes posteriores a la emisión y los documentos relacionados (nota de
 	 * crédito, original, consolidada, dividida). 404 si la factura no es del contrato o el contrato no es del holding.
 	 */
-	async invoiceDetail(idOrNumber: string, invoiceId: string, holdingId: string) {
+	async invoiceDetail(idOrNumber: string, invoiceId: string, holdingId: string, options: { fromOrigin?: boolean } = {}) {
 		const contract = await this.resolveContract(idOrNumber, holdingId);
+		// Unificada de otro contrato con líneas de este (30-11, Reutter CTR-2026-173): la lista de Facturas del contrato secundario la muestra,
+		// así que su lectura (`fromOrigin`, solo el GET del detalle) la abre con los datos del contrato dueño. Las acciones siguen pidiendo
+		// la factura por su contrato: desde el secundario la pantalla enlaza al contrato dueño (`contract_id` / `contract_number`).
+		const ownerId = options.fromOrigin ? await this.unifiedOwnerOf(invoiceId, contract.id, holdingId) : contract.id;
 		const [[header], lines, references, adjustments, related, history] = await Promise.all([
 			this.dataSource.query<Row[]>(
 				`SELECT i.id, i.invoice_number, i.status, i.document_type, i.invoice_type, i.credit_type,
@@ -1371,7 +1385,7 @@ export class ContractsService {
 					FROM invoice_items ii WHERE ii.invoice_id = i.id
 				) lines ON true
 				WHERE i.id = $1::uuid AND i.contract_id = $2 AND i.holding_id = $3`,
-				[invoiceId, contract.id, holdingId]
+				[invoiceId, ownerId, holdingId]
 			),
 			this.dataSource.query<Row[]>(
 				`SELECT ii.id, ii.description, ii.description_locked, ii.quantity, ii.unit_of_measure, ii.quantity_source, ii.discount_pct,
@@ -1388,7 +1402,7 @@ export class ContractsService {
 				ORDER BY ii.billing_period_start NULLS LAST, ci.product_name NULLS LAST, ci.account NULLS FIRST, ii.contract_item_id,
 					CASE WHEN jsonb_typeof(ii.pricing_breakdown) = 'array' THEN (ii.pricing_breakdown->0->>'line_index')::int END NULLS FIRST,
 					ii.created_at, ii.id`,
-				[invoiceId, contract.id, holdingId]
+				[invoiceId, ownerId, holdingId]
 			),
 			this.dataSource.query<Row[]>(
 				`SELECT r.id, r.document_type_code AS type, r.document_type_name AS name, r.document_number AS code,
@@ -1402,7 +1416,7 @@ export class ContractsService {
 				JOIN billing_references br ON br.id = rl.reference_id
 				JOIN invoices i ON i.id = rl.invoice_id
 				WHERE rl.invoice_id = $1::uuid AND i.contract_id = $2 AND i.holding_id = $3`,
-				[invoiceId, contract.id, holdingId]
+				[invoiceId, ownerId, holdingId]
 			),
 			this.dataSource.query<Row[]>(
 				`SELECT a.id, a.type, a.amount_diff, a.notes, a.adjusted_at, u.id AS user_id, COALESCE(u.name, u.email) AS user_name
@@ -1411,7 +1425,7 @@ export class ContractsService {
 				LEFT JOIN users u ON u.id = a.adjusted_by
 				WHERE a.invoice_id = $1::uuid AND i.contract_id = $2 AND i.holding_id = $3
 				ORDER BY a.adjusted_at DESC, a.created_at DESC`,
-				[invoiceId, contract.id, holdingId]
+				[invoiceId, ownerId, holdingId]
 			),
 			this.dataSource.query<Row[]>(
 				`SELECT o.id, o.invoice_number, o.document_type, o.credit_type, o.status, o.issue_date::text AS issue_date,
@@ -1428,7 +1442,7 @@ export class ContractsService {
 					AND (o.related_invoice_id = i.id OR o.id = i.related_invoice_id OR o.id = i.consolidated_into_invoice_id OR o.id = i.split_from_invoice_id)
 				WHERE i.id = $1::uuid AND i.contract_id = $2 AND i.holding_id = $3
 				ORDER BY o.issue_date NULLS LAST, o.created_at`,
-				[invoiceId, contract.id, holdingId]
+				[invoiceId, ownerId, holdingId]
 			),
 			// Historial de la factura: eventos del contrato que la nombran (`metadata.invoice_id`, operaciones del 360) o la incluyen
 			// (`metadata.invoice_ids`, `created_invoices`, `invoices_updated`, `invoices_cancelled`, `created_credit_notes` de modificaciones/consumo)
@@ -1450,7 +1464,7 @@ export class ContractsService {
 						OR e.metadata->>'cancelled_invoice_id' = i.id::text
 						OR e.metadata->>'complements_invoice_id' = i.id::text)
 				ORDER BY e.created_at DESC`,
-				[invoiceId, contract.id, holdingId]
+				[invoiceId, ownerId, holdingId]
 			),
 		]);
 
@@ -1560,6 +1574,8 @@ export class ContractsService {
 			export_details: (header.export_details as Record<string, unknown> | null | undefined) ?? null,
 			client_country: toText(header.client_country),
 			client_address: toText(header.client_address),
+			/** Contrato dueño de la factura: distinto del consultado cuando es una unificada de otro contrato con líneas de este. */
+			contract_id: ownerId,
 			contract_number: toText(header.contract_number),
 			tax_document_type_name: toText(header.tax_document_type_name),
 			// Multimoneda (spec-multimoneda §3): el contrato factura ítems en distintas monedas; cada línea trae su par (`currency` → moneda de
@@ -1667,6 +1683,21 @@ export class ContractsService {
 	 * `legacy_unified` y `contributions[]` de los documentos `Unificada`/`Consolidada` dados (spec multimoneda §7/§9), en una sola consulta.
 	 * Sin ids no consulta (las demás facturas no cambian su respuesta).
 	 */
+	/**
+	 * Contrato dueño de una factura vista desde `contractId`: el mismo, o el de una unificada vigente de otro contrato que lleva líneas de
+	 * este (mismo criterio que la lista de Facturas). Si no es ninguno de los dos, devuelve `contractId` y el detalle responde 404.
+	 */
+	private async unifiedOwnerOf(invoiceId: string, contractId: string, holdingId: string): Promise<string> {
+		const [row] = await this.dataSource.query<Row[]>(
+			`SELECT i.contract_id FROM invoices i
+			WHERE i.id = $1::uuid AND i.holding_id = $3 AND i.contract_id <> $2 AND i.invoice_type = 'Unificada'
+				AND EXISTS (SELECT 1 FROM invoice_items x WHERE x.invoice_id = i.id AND x.contract_id = $2)`,
+			[invoiceId, contractId, holdingId]
+		);
+
+		return toText(row?.contract_id) ?? contractId;
+	}
+
 	private async unifiedFields(invoiceIds: string[], holdingId: string): Promise<Map<string, UnifiedReadFields>> {
 		if (!invoiceIds.length) return new Map();
 

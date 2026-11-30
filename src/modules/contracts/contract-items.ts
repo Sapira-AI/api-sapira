@@ -126,6 +126,8 @@ export interface PendingInvoiceLine {
 	issue_date: string | null;
 	contract_item_id: string;
 	subtotal: number;
+	/** Inicio del período que cobra la línea (para `next_period_start` del grupo). */
+	period_start?: string | null;
 }
 
 export interface ItemGroup {
@@ -152,6 +154,12 @@ export interface ItemGroup {
 	/** El producto + cuenta tiene otros grupos vigentes (varias madres): el front los distingue por cantidad y precio. */
 	split: boolean;
 	next_invoice: { id: string; issue_date: string | null; amount: number; matches: boolean } | null;
+	/**
+	 * Inicio del próximo período por emitir del producto que todavía no empieza (el primero posterior a hoy); null si no hay. Es la fecha
+	 * por defecto de un cambio de precio o cantidad (30-11): la fecha de emisión de la próxima factura no sirve, porque puede estar
+	 * reprogramada (Reutter: emisión 23-12 para el período que parte el 01-12) o ser el cierre del período (mes vencido).
+	 */
+	next_period_start: string | null;
 	/** Precio común de los ítems vigentes del grupo (todos con el mismo `price.id`); si difieren o no tienen, `null`. */
 	price: ItemPrice | null;
 	metric: ItemMetric | null;
@@ -339,6 +347,11 @@ export const buildItemGroups = <T extends GroupableItem>(
 
 			nextInvoice = { id: earliest.invoice_id, issue_date: earliest.issue_date, amount, matches: Math.abs(amount - perInvoice) <= 0.05 };
 		}
+		const nextPeriodStart =
+			lines
+				.map((line) => line.period_start ?? '')
+				.filter((date) => date > today)
+				.sort()[0] ?? null;
 
 		const scopePrices = scope.map((item) => priceOf(item));
 		const priceIds = new Set(scopePrices.map((fields) => fields?.price?.id ?? null));
@@ -366,6 +379,7 @@ export const buildItemGroups = <T extends GroupableItem>(
 			root_item_id: root,
 			split,
 			next_invoice: nextInvoice,
+			next_period_start: nextPeriodStart,
 			price: shared?.price ?? null,
 			metric: shared?.metric ?? null,
 			catalog_price: shared?.catalog_price ?? null,

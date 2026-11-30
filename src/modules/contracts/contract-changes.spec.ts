@@ -8,8 +8,10 @@ import {
 	type ChangeInvoiceLineRow,
 	type ChangePlan,
 	currentNetUnit,
+	glosaBaseOf,
 	monthsCeil,
 	planChange,
+	productGlosa,
 	repriceConsumptionLine,
 	taxRateFor,
 	telescopicShares,
@@ -3472,6 +3474,50 @@ describe('upsell en un contrato secundario con un período dentro de una unifica
 
 		expect(codes(plan).blockers).toContain('unified_issued');
 		expect(plan.preview.blockers.find((blocker) => blocker.code === 'unified_issued')?.message).toContain('FAC 028436');
+	});
+
+	it('glosa del proporcional: lleva el texto de la línea del producto con su propio período; con plantilla o sin período reconocible, la del generador', () => {
+		const withText = (text: (mm: string) => string, contract = {}) => {
+			const base = secundario();
+
+			return {
+				...base,
+				contract: { ...base.contract, ...contract },
+				invoices: base.invoices.map((invoice) => ({
+					...invoice,
+					lines: invoice.lines.map((line) =>
+						line.contract_item_id === LICENCIA ? { ...line, description: text((invoice.issue_date ?? '').slice(5, 7)) } : line
+					),
+				})),
+			};
+		};
+		const servicio = (mm: string) => `Servicio de monitoreo- Periodo 01/${mm}/2026 a ${mm === '11' ? '30' : '31'}/${mm}/2026`;
+		const glosa = (plan: ChangePlan) =>
+			created(plan)[0].invoices[0].lines.map((line) => (line as unknown as { description: string }).description);
+
+		expect(glosa(cambio({ quantity: 12, unit_price: 100 }, {}, withText(servicio)))).toEqual([
+			'Servicio de monitoreo- Periodo 22/10/2026 a 31/10/2026',
+		]);
+		expect(glosa(cambio({ quantity: 12, unit_price: 100 }, { first_period_invoice: 'immediate' }, withText(servicio)))).toEqual([
+			'Servicio de monitoreo- Periodo 22/10/2026 a 31/10/2026',
+		]);
+		// La línea del producto no nombra su período con fechas: no hay qué reemplazar, queda la glosa del generador.
+		expect(
+			glosa(
+				cambio(
+					{ quantity: 12, unit_price: 100 },
+					{},
+					withText(() => 'Servicio de monitoreo - Periodo Noviembre 2026')
+				)
+			)
+		).toEqual(['Licencia - Periodo 22/10/2026 a 31/10/2026']);
+		expect(
+			productGlosa({ description: 'X - Periodo 01/11/2026 a 30/11/2026', start: '2026-11-01', end: '2026-11-30' }, '2026-10-22', '2026-10-31')
+		).toBe('X - Periodo 22/10/2026 a 31/10/2026');
+		expect(productGlosa({ description: 'X - Noviembre', start: '2026-11-01', end: '2026-11-30' }, '2026-10-22', '2026-10-31')).toBeNull();
+		// Con plantilla de descripción en el contrato manda la plantilla: no se copia el texto de otra línea.
+		expect(glosaBaseOf(withText(servicio, { invoice_description_template: { parts: [] } as never }), LICENCIA)).toBeNull();
+		expect(glosaBaseOf(withText(servicio), LICENCIA)).toMatchObject({ start: '2026-12-01', end: '2026-12-31' });
 	});
 
 	it('sin unificadas: con octubre emitido y la factura de noviembre reprogramada a una fecha ya pasada, el proporcional igual va a noviembre', () => {

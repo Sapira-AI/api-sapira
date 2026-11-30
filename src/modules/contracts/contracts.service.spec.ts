@@ -1158,6 +1158,31 @@ describe('ContractsService', () => {
 				await expect(other.service.invoiceDetail(CONTRACT_ID, INVOICE_ID, 'h-otro')).rejects.toBeInstanceOf(NotFoundException);
 				expect(other.query).toHaveBeenCalledTimes(1);
 			});
+
+			it('lectura desde un contrato secundario (Reutter 30-11): abre la unificada de otro contrato que lleva líneas de este y dice de cuál es; las acciones siguen exigiendo el contrato dueño', async () => {
+				const OWNER = '99999999-9999-4999-8999-999999999999';
+				// La factura es del contrato dueño: las consultas del detalle solo la encuentran con su id.
+				const owned = (sql: string, params: unknown[]) =>
+					sql.includes('LIMIT 1')
+						? [{ id: CONTRACT_ID }]
+						: sql.includes("i.contract_id <> $2 AND i.invoice_type = 'Unificada'")
+							? [{ contract_id: OWNER }]
+							: sql.includes('FROM invoices i') && sql.includes('i.id = $1::uuid AND i.contract_id = $2')
+								? params[1] === OWNER
+									? [{ ...header, invoice_type: 'Unificada', contract_number: 'CTR-2026-173-WSP' }]
+									: []
+								: [];
+				const read = build(owned);
+				const result = await read.service.invoiceDetail(CONTRACT_ID, INVOICE_ID, 'h-1', { fromOrigin: true });
+
+				expect(result).toMatchObject({ id: INVOICE_ID, invoice_type: 'Unificada', contract_id: OWNER, contract_number: 'CTR-2026-173-WSP' });
+				// Sin `fromOrigin` (lo que usan las acciones) la misma factura no es del contrato: 404, como siempre.
+				await expect(build(owned).service.invoiceDetail(CONTRACT_ID, INVOICE_ID, 'h-1')).rejects.toBeInstanceOf(NotFoundException);
+				// Una factura propia dice su propio contrato.
+				const own = await build(route).service.invoiceDetail(CONTRACT_ID, INVOICE_ID, 'h-1', { fromOrigin: true });
+
+				expect(own.contract_id).toBe(CONTRACT_ID);
+			});
 		});
 	});
 
@@ -1191,6 +1216,21 @@ describe('ContractsService', () => {
 			]);
 			expect(alerts.find((alert) => alert.code === 'balance')!.message).toContain('200,00');
 			for (const alert of alerts) expect(alert.message).not.toMatch(/_id|total_value|final_price/);
+		});
+
+		it('"el monto total no coincide con la suma de sus líneas": una unificada se compara en moneda de factura (Reutter 30-11)', async () => {
+			// Encabezado en CLP y líneas en UF y USD: en moneda del contrato nunca cuadran. La consulta separa el caso.
+			const { service, query } = build(() => []);
+
+			await (service as unknown as { alerts: (id: string, holding: string, today: string) => Promise<unknown> }).alerts(
+				CONTRACT_ID,
+				'h-1',
+				'2026-11-30'
+			);
+			const sql = query.mock.calls.map(([text]) => String(text)).find((text) => text.includes('AS header_vs_lines'));
+
+			expect(sql).toContain("CASE WHEN i.invoice_type = 'Unificada' THEN");
+			expect(sql).toContain('SUM(ii.subtotal_invoice_currency)');
 		});
 
 		it('sin problemas no hay alertas', () => {
@@ -1584,7 +1624,8 @@ describe('ContractsController', () => {
 			lines: [],
 			last_send_attempt: null,
 		});
-		expect(service.invoiceDetail).toHaveBeenCalledWith('CTR-2026-184', INVOICE_ID, 'h-1');
+		// El GET es de lectura: abre también la unificada de otro contrato con líneas de este (`fromOrigin`).
+		expect(service.invoiceDetail).toHaveBeenCalledWith('CTR-2026-184', INVOICE_ID, 'h-1', true);
 	});
 
 	it('descarga de documentos: pasa contrato, documento y holding del guard al servicio 360', async () => {
