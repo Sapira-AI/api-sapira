@@ -536,6 +536,31 @@ export interface ChangeInvoiceDetail {
 	invoice_currency_amounts?: { before: number | null; after: number | null } | null;
 }
 
+/** Estado de un producto del contrato en la vista previa de un cambio de precio o cantidad (montos mensuales en la moneda del ítem). */
+export interface ProductChangeState {
+	quantity: number;
+	/** Unitario mensual de lista, antes del descuento; null con modelo de precio (sale de su modelo). */
+	unit_price: number | null;
+	discount_pct: number;
+	/** Unitario mensual final: `unit_price × (1 − discount_pct / 100)`; null con modelo de precio. */
+	net_unit_price: number | null;
+	mrr: number;
+}
+
+export interface ProductChange {
+	item_id: string;
+	product_name: string | null;
+	account: string | null;
+	currency: string | null;
+	categoria: 'UPSELL' | 'DOWNSELL';
+	/** Qué cambió: la cantidad, el precio (unitario o descuento) o los dos. Es la misma marca que guarda el ajuste. */
+	kind: AdjustmentKind;
+	effective_date: string;
+	uses_price_model: boolean;
+	before: ProductChangeState;
+	after: ProductChangeState;
+}
+
 export interface ChangePreview {
 	type: ChangeType;
 	effective_date: string;
@@ -572,6 +597,12 @@ export interface ChangePreview {
 	warnings: ChangeWarning[];
 	blockers: ChangeBlocker[];
 	can_apply: boolean;
+	/**
+	 * `item_change` (camino único de precio y cantidad, 29-11): por producto, cómo está y cómo queda. El precio va siempre en sus tres
+	 * partes (unitario mensual de lista, descuento % y unitario final) y es el mismo dato con que se calcula el cambio: la pantalla lo
+	 * muestra tal cual, no lo deduce de los ítems.
+	 */
+	product_changes?: ProductChange[];
 	/** `billing_conditions` con `apply_to_pending`: Por Emitir que toman el texto nuevo y las omitidas (bloqueos del masivo de facturas). */
 	pending_terms?: PendingTermsResult;
 	/** `contract_cancel` (§9.3.1): facturas que piden decisión (`change.invoice_decisions`) y la decisión usada en este cálculo. */
@@ -5359,6 +5390,7 @@ export function planItemChange(ctx: ChangeContext, req: ContractChangeRequestDto
 	const reterms: RetermResult['reterm'][] = [];
 	/** Rebajas con fecha anterior a facturas emitidas en modo `compensate_next`: se compensan al final, con todas las líneas ya reescritas. */
 	const retroactiveDownsells: CompensationInput[] = [];
+	const productChanges: ProductChange[] = [];
 	let mrrDelta = 0;
 
 	p.assertState();
@@ -5645,6 +5677,30 @@ export function planItemChange(ctx: ChangeContext, req: ContractChangeRequestDto
 				)
 			: round2(valueMonthly * coveredMonths);
 
+		productChanges.push({
+			item_id: item.id,
+			product_name: item.product_name,
+			account: item.account,
+			currency: item.currency ?? ctx.contract.contract_currency,
+			categoria: delta.categoria,
+			kind,
+			effective_date: start,
+			uses_price_model: Boolean(pricedSpec),
+			before: {
+				quantity: group.quantity ?? num(item.quantity),
+				unit_price: pricedSpec ? null : round6(vigente.unit),
+				discount_pct: pricedSpec ? 0 : round6(vigente.pct),
+				net_unit_price: pricedSpec ? null : round6(vigente.unit * (1 - vigente.pct / 100)),
+				mrr: round2(group.mrr),
+			},
+			after: {
+				quantity: num(ref.quantity),
+				unit_price: pricedSpec ? null : round6(unitNew),
+				discount_pct: pricedSpec ? 0 : round6(pct),
+				net_unit_price: pricedSpec ? null : round6(unitNew * (1 - pct / 100)),
+				mrr: round2(group.mrr + delta.mrr_delta),
+			},
+		});
 		categories.add(delta.categoria);
 		subtypes.add(bothAxes ? 'RENEGOTIATION' : delta.quantity_delta !== 0 ? 'quantity' : 'price');
 		mrrDelta += p.toContract(delta.mrr_delta, item.currency, item.start_date ?? start);
@@ -5937,6 +5993,7 @@ export function planItemChange(ctx: ChangeContext, req: ContractChangeRequestDto
 		.filter((entry): entry is IssuedCompensationPreview => Boolean(entry));
 
 	if (compensations.length) p.extras.issued_compensation = compensations;
+	if (productChanges.length) p.extras.product_changes = productChanges;
 	p.addGeneratedInvoices(newItems, req.change.first_period_invoice ?? 'cycle');
 	p.closeHeaders(reterms.length ? 'Cambio de frecuencia o plazo' : 'Cambio de precio o cantidad');
 	p.mrrDelta = round2(mrrDelta);

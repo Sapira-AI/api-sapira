@@ -280,8 +280,16 @@ facturas por **F3** (estado objetivo → cambio mínimo, generador v2 para lo nu
   invoices: { updated: [{ id, issue_date, lines_changed, subtotal_before, subtotal_after }],
               created: PreviewInvoice[], cancelled: [{ id }], credit_notes: [{ mirrors_invoice_id, total, currency, fx }] },
   rsm: { mrr_delta, momentum, first_month, months_rebuilt, closed_months_skipped },
-  warnings: [{ code, message }], blockers: [{ code, message, next_step }] }
+  warnings: [{ code, message }], blockers: [{ code, message, next_step }],
+  product_changes?: [{ item_id, product_name, account, currency, categoria, kind, effective_date, uses_price_model,   // solo item_change
+                       before: { quantity, unit_price, discount_pct, net_unit_price, mrr }, after: {…} }] }
 ```
+
+`product_changes` (29-11, camino único de precio y cantidad): por producto de un `item_change`, cómo está y cómo queda. El precio va en
+sus tres partes (unitario mensual de lista, descuento % y unitario final) y es el mismo dato con que se calcula el cambio
+(`currentListPrice` para el antes; el pedido para el después). `kind` es la marca del ajuste (`quantity`, `price`,
+`price_and_quantity`). Con modelo de precio, `unit_price` y `net_unit_price` van en null. La pantalla lo muestra tal cual en el bloque
+"Qué cambia"; no lo deduce de los ítems.
 
 Blockers (invariantes): `period_closed`, `issued_after_effective_date` (solo `item_change` DOWNSELL; el UPSELL dentro de un período emitido no bloquea: prorratea por días hasta lo emitido, aviso `upsell_within_issued_period`, 28-10; desde el 16-11 la rebaja admite `change.issued_overcharge: compensate_next`, que la aplica desde su fecha real y compensa lo cobrado de más en las próximas Por Emitir del mismo producto, sin descuento, ver §9.6d), `not_active`, `manual_lines_pending` (solo `contract_cancel`),
 `item_already_churned`, `item_already_renewed`, `unified_invoice_in_range` (hasta A.5), `fixed_fx_without_rate`,

@@ -1621,6 +1621,33 @@ describe('item_change sobre un ítem con descuento % (soporte SimpliRoute 23-11,
 		}
 	});
 
+	it('la vista previa trae el producto antes y después con el precio en sus tres partes (product_changes)', () => {
+		// Cantidad: el precio no cambia y se nombra igual en los dos lados (968 − 10 % = 871,20).
+		expect(planChange(ctx(), change({ quantity: 45, unit_price: 968, discount_value: 10 })).preview.product_changes).toEqual([
+			{
+				item_id: LICENCIA,
+				product_name: 'PATHFINDER+',
+				account: null,
+				currency: 'CLP',
+				categoria: 'UPSELL',
+				kind: 'quantity',
+				effective_date: '2026-12-01',
+				uses_price_model: false,
+				before: { quantity: 44, unit_price: 968, discount_pct: 10, net_unit_price: 871.2, mrr: 38332.8 },
+				after: { quantity: 45, unit_price: 968, discount_pct: 10, net_unit_price: 871.2, mrr: 39204 },
+			},
+		]);
+		// Precio y cantidad a la baja: el precio nuevo vale para todas las unidades.
+		expect(planChange(ctx(), change({ quantity: 40, unit_price: 900, discount_value: 5 })).preview.product_changes).toMatchObject([
+			{
+				categoria: 'DOWNSELL',
+				kind: 'price_and_quantity',
+				before: { quantity: 44, unit_price: 968, discount_pct: 10, net_unit_price: 871.2, mrr: 38332.8 },
+				after: { quantity: 40, unit_price: 900, discount_pct: 5, net_unit_price: 855, mrr: 34200 },
+			},
+		]);
+	});
+
 	it('unitario sin discount_value: 400 en el campo (antes la API volvía a aplicar el 10 % y el upsell quedaba como DOWNSELL −3.049,20)', () => {
 		expect(fields(() => planChange(ctx(), change({ quantity: 45, unit_price: 871.2 })))).toEqual(['change.items.0.discount_value']);
 		expect(fields(() => planChange(ctx(), change({ quantity: 45, unit_price: 968 })))).toEqual(['change.items.0.discount_value']);
