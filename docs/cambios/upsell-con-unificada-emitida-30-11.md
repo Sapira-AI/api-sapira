@@ -6,7 +6,7 @@ Cotización de upsell `006RO00000fb9zBYAQ`: +2 PATHFINDER+ desde el 22-10-2026, 
 factura: octubre queda como está y la diferencia se cobra prorrateada en una factura por emitir (regla del 28-10,
 [`upsell-dentro-de-periodo-emitido.md`](./upsell-dentro-de-periodo-emitido.md)).
 
-Construido el 30-11 en `domi`. Sin cambios de esquema ni de datos. No se aplicó el cambio en CTR-2026-173: lo hace la usuaria después
+Construido el 30-11 y desplegado en QA y en producción el mismo día (API v0.0.177). Sin cambios de esquema ni de datos. No se aplicó el cambio en CTR-2026-173: lo hace la usuaria después
 del deploy.
 
 ## La causa

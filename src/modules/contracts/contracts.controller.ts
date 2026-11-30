@@ -844,7 +844,7 @@ export class ContractsController {
 	})
 	@ApiResponse({ status: 404, description: 'Contrato de otro holding o factura que no es del contrato' })
 	async invoiceDetail(@Param('id') id: string, @Param('invoiceId', new ParseUUIDPipe()) invoiceId: string, @HoldingId() holdingId: string) {
-		return await this.contractInvoicesService.invoiceDetail(id, invoiceId, holdingId);
+		return await this.contractInvoicesService.invoiceDetail(id, invoiceId, holdingId, true);
 	}
 
 	// ---------------------------------------------------------------- facturas del contrato: operaciones (spec facturas §3.1–3.3)

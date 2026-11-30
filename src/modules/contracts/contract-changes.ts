@@ -1124,6 +1124,49 @@ export const conversionOf = (contract: ChangeContractRow, extra: FxPeriodRate[] 
 export type UnifiedState = 'editable' | 'in_erp' | 'issued';
 
 /** Origen dentro de una unificada Por Emitir sin borrador en el ERP: se edita como Por Emitir y la unificada se re-copia (Brightcell 10-11). */
+/** Línea de referencia de un producto: su texto y el período que nombra. */
+export interface GlosaBase {
+	description: string;
+	start: string;
+	end: string;
+}
+
+const slashDay = (iso: string) => `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(0, 4)}`;
+
+/**
+ * Texto para una línea nueva de un producto, igual al de su línea de referencia pero con el período de la línea nueva (30-11, Reutter
+ * CTR-2026-173: el proporcional de un aumento salía "PATHFINDER+ - Periodo 22/10/2026 a 31/10/2026" junto a líneas del mismo producto
+ * escritas "Servicio … - Periodo 01/11/2026 a 30/11/2026"). Solo cuando la referencia nombra su período como "dd/mm/aaaa a dd/mm/aaaa";
+ * si lo escribe de otra forma ("Periodo Septiembre 2026") devuelve null y la línea conserva la glosa del generador.
+ */
+export function productGlosa(base: GlosaBase, start: string, end: string): string | null {
+	const period = `${slashDay(base.start)} a ${slashDay(base.end)}`;
+
+	return base.description.includes(period) ? base.description.replace(period, `${slashDay(start)} a ${slashDay(end)}`) : null;
+}
+
+/**
+ * Línea de referencia del producto para las líneas que un cambio le agrega: la más reciente del ítem (en facturas vigentes) cuyo texto
+ * nombra su período. Sin plantilla de descripción en el contrato solamente: con plantilla el generador ya escribe todas las líneas igual
+ * y copiar un texto arrastraría sus variables (cantidad, precio).
+ */
+export function glosaBaseOf(ctx: Pick<ChangeContext, 'contract' | 'invoices'>, itemId: string): GlosaBase | null {
+	if (ctx.contract.invoice_description_template) return null;
+	const lines = ctx.invoices
+		.filter((invoice) => invoice.status !== 'Cancelada' && !invoice.voided && !/^(NC|ND)$/i.test(invoice.document_type ?? ''))
+		.flatMap((invoice) => invoice.lines)
+		.filter((line) => line.contract_item_id === itemId && line.description && line.billing_period_start && line.billing_period_end)
+		.sort((a, b) => (b.billing_period_start ?? '').localeCompare(a.billing_period_start ?? ''));
+
+	for (const line of lines) {
+		const base = { description: line.description!, start: line.billing_period_start!, end: line.billing_period_end! };
+
+		if (productGlosa(base, base.start, base.end)) return base;
+	}
+
+	return null;
+}
+
 /** Cómo se nombra una unificada en avisos y bloqueos: su folio o, si aún no lo tiene, su fecha de emisión (nunca el identificador interno). */
 export const unifiedLabel = (number: string | null | undefined, issueDate: string | null | undefined) =>
 	number ?? (issueDate ? `por emitir del ${issueDate}` : 'por emitir');
@@ -1503,6 +1546,8 @@ class Planner {
 	mergeIntoPast = false;
 	/** Tramo previo de un aumento (clave del ítem nuevo → Por Emitir): va a la factura cuya línea actualiza el mismo cambio. */
 	cycleTargets = new Map<string, string>();
+	/** Texto de la línea del producto (clave del ítem nuevo → línea de referencia) para las líneas que el cambio le agrega (`productGlosa`). */
+	glosaBases = new Map<string, GlosaBase>();
 	/** Ítems de ciclo propio (§9.3.9), existentes y nuevos (`new:N`): `mergeTarget` solo los funde con PE de la misma fecha exacta. */
 	readonly ownCycleKeys = new Set<string>();
 	/** Campos opcionales del preview que agrega cada tipo (decisiones, sugerencias, pactos, tasas extendidas, ramas de reactivación). */
@@ -2511,6 +2556,15 @@ class Planner {
 		let invoices = engine.invoices;
 		let stubs = new Set<number>();
 
+		// Las líneas que un cambio agrega a un producto llevan el texto de la línea de ese producto, con su propio período.
+		for (const invoice of invoices)
+			for (const line of invoice.lines) {
+				const base = this.glosaBases.get(line.item_key);
+				const text = base ? productGlosa(base, line.billing_period_start, line.billing_period_end) : null;
+
+				if (text) line.description = text;
+			}
+
 		if (firstPeriod === 'immediate') ({ invoices, stubs } = splitImmediateStubs(invoices, items, contract));
 		const fittedWarning = engine.description_fitted_lines
 			? descriptionFittedWarning(engine.description_fitted_lines, contract.description_max_chars ?? null)
@@ -2892,6 +2946,7 @@ class Planner {
 					issue_date: invoice.issue_date,
 					contract_item_id: line.contract_item_id!,
 					subtotal: line.subtotal,
+					period_start: line.billing_period_start ?? null,
 				}))
 		);
 		const preview: ChangePreview = {
@@ -6002,6 +6057,10 @@ export function planItemChange(ctx: ChangeContext, req: ContractChangeRequestDto
 				}
 			}
 		} else {
+			// Las líneas propias del ajuste (el tramo previo, o todas si no hay línea única) llevan el texto de la línea del producto.
+			const glosaBase = glosaBaseOf(ctx, item.id);
+
+			if (glosaBase) p.glosaBases.set(newItem.key, glosaBase);
 			if (!merge) newItems.push(newItem);
 			else {
 				if (merge.head_end) {

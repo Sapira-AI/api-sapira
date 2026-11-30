@@ -155,7 +155,7 @@ export class Contract360Service {
 				i.requires_references_for_billing, COALESCE(i.auto_invoice, false) AS auto_invoice, i.related_invoice_id,
 				l.period_start::text AS period_start, l.period_end::text AS period_end,
 				COALESCE(l.lines_count, 0) AS lines_count, COALESCE(l.lines_without_product, 0) AS lines_without_product,
-				COALESCE(l.has_non_recurring, false) AS has_non_recurring, l.fx_rate_source, l.own_subtotal,
+				COALESCE(l.has_non_recurring, false) AS has_non_recurring, l.fx_rate_source, l.own_subtotal, l.own_currency, l.own_subtotal_invoice,
 				CASE WHEN i.status = '${PENDING_STATUS}' AND i.is_active THEN ${UNMAPPED_PRODUCTS_SQL('i')} ELSE '{}'::text[] END AS unmapped_products,
 				(SELECT COUNT(*) FROM invoice_references r WHERE r.invoice_id = i.id)
 					+ (SELECT COUNT(*) FROM invoice_reference_links rl WHERE rl.invoice_id = i.id) AS references_count
@@ -165,7 +165,8 @@ export class Contract360Service {
 					COUNT(*) FILTER (WHERE ii.product_id IS NULL) AS lines_without_product,
 					bool_or(ci.is_recurring = false) AS has_non_recurring,
 					mode() WITHIN GROUP (ORDER BY ii.fx_rate_source) FILTER (WHERE ii.fx_rate_source IS NOT NULL) AS fx_rate_source,
-					SUM(ii.subtotal_contract_currency) AS own_subtotal
+					SUM(ii.subtotal_contract_currency) AS own_subtotal, MAX(ii.contract_currency) AS own_currency,
+					CASE WHEN bool_or(ii.subtotal_invoice_currency IS NULL) THEN NULL ELSE SUM(ii.subtotal_invoice_currency) END AS own_subtotal_invoice
 				FROM invoice_items ii
 				LEFT JOIN contract_items ci ON ci.id = ii.contract_item_id
 				WHERE ii.invoice_id = i.id AND (i.invoice_type IS DISTINCT FROM '${UNIFIED_INVOICE_TYPE}' OR ii.contract_id = $1)
@@ -184,12 +185,19 @@ export class Contract360Service {
 			issue_date: toText(row.issue_date),
 			original_issue_date: toText(row.original_issue_date),
 			due_date: toText(row.due_date),
-			contract_currency: toText(row.contract_currency),
+			// Unificada: solo las líneas de este contrato, con **su** moneda y su monto en moneda de factura; el encabezado suma monedas y
+			// contratos distintos (30-11, Reutter: "Próxima factura" mostraba UF 14,52 rotulado con la moneda del encabezado, "CLP 15").
+			contract_currency:
+				toText(row.invoice_type) === UNIFIED_INVOICE_TYPE
+					? (toText(row.own_currency) ?? toText(row.contract_currency))
+					: toText(row.contract_currency),
 			invoice_currency: toText(row.invoice_currency),
-			// Unificada: solo las líneas de este contrato (en su moneda); el encabezado suma monedas y contratos distintos.
 			amount_contract_ccy:
 				toText(row.invoice_type) === UNIFIED_INVOICE_TYPE ? toNumber(row.own_subtotal) : toNumber(row.amount_contract_currency),
-			amount_invoice_ccy: toNullableNumber(row.amount_invoice_currency),
+			amount_invoice_ccy:
+				toText(row.invoice_type) === UNIFIED_INVOICE_TYPE
+					? toNullableNumber(row.own_subtotal_invoice)
+					: toNullableNumber(row.amount_invoice_currency),
 			fx_contract_to_invoice: toNullableNumber(row.fx_contract_to_invoice),
 			fx_rate_source: toText(row.fx_rate_source),
 			requires_references: row.requires_references_for_billing === true,

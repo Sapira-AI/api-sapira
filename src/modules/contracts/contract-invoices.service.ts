@@ -333,9 +333,13 @@ export class ContractInvoicesService {
 	 * Detalle de la factura (`ContractsService.invoiceDetail`) más `last_send_attempt`: el último intento de envío al ERP del log del
 	 * scheduler, traducido a palabras de la usuaria (`translateErpError`). Lo usan `GET …/invoices/:invoiceId` y "Enviar al ERP ahora".
 	 */
-	async invoiceDetail(idOrNumber: string, invoiceId: string, holdingId: string) {
+	async invoiceDetail(idOrNumber: string, invoiceId: string, holdingId: string, fromOrigin = false) {
 		const [detail, lastSendAttempt] = await Promise.all([
-			this.contracts.invoiceDetail(idOrNumber, invoiceId, holdingId),
+			// `fromOrigin` (solo la lectura del GET): abre también la unificada de otro contrato que lleva líneas de este, que la lista del
+			// contrato muestra. Las acciones ("Enviar al ERP ahora") siguen pidiendo la factura por su contrato.
+			fromOrigin
+				? this.contracts.invoiceDetail(idOrNumber, invoiceId, holdingId, { fromOrigin: true })
+				: this.contracts.invoiceDetail(idOrNumber, invoiceId, holdingId),
 			this.scheduler.lastSendAttempt(invoiceId, holdingId),
 		]);
 
