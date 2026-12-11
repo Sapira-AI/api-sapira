@@ -134,6 +134,92 @@ describe('ajuste de precio en lote', () => {
 	});
 });
 
+/**
+ * S07273 (SimpliRoute, lote del 01-12): PATHFINDER+ con dos ítems que terminaron el 31-08 sin renovarse (25 y 10 unidades) y uno vigente.
+ * Los terminados recibían un cambio "al renovar" que nunca se aplica; ahora quedan fuera y la fila lo dice.
+ */
+describe('ajuste de precio en lote: ítems que ya terminaron sin renovarse (S07273, 11-12)', () => {
+	const PRODUCT = 'a0000000-0000-4000-8000-000000000001';
+	const terminado = (id: string, quantity: number) =>
+		itemRow({ id, product_id: PRODUCT, quantity, monthly_price: quantity * 100, start_date: '2026-08-01', end_date: '2026-08-31' });
+	const vigente = () => itemRow({ product_id: PRODUCT });
+
+	it('con filtro de productos: un cambio solo para el ítem vigente; los terminados quedan fuera con su motivo', async () => {
+		const { service, create, contexts } = build();
+
+		contexts[ACTIVE] = context({ items: [terminado('old-25', 25), terminado('old-10', 10), vigente()], scheduled_changes: [] });
+		const request = { ids: [ACTIVE], change, product_ids: [PRODUCT] };
+		const [row] = (await service.previewScheduledChange(request, HOLDING, today)).data;
+
+		expect([row.can_save, row.applies, row.items, row.items_ended, row.mrr_before, row.mrr_after]).toEqual([true, 'on_date', 1, 2, 1000, 1050]);
+		expect(row.warnings).toContain('"Licencia" terminó el 2026-08-31 y no se renovó: queda fuera (renuévalo o registra su baja)');
+		await service.applyScheduledChange(request, HOLDING, 'auth-1', today);
+		// Antes: tres cambios, dos de ellos "al renovar" sobre ítems que nadie va a renovar.
+		expect(create.mock.calls.map((call) => [(call[1] as { contract_item_id?: string }).contract_item_id, call[1].trigger])).toEqual([
+			[LICENCIA, 'on_date'],
+		]);
+	});
+
+	it('todo el contrato: el cambio se guarda para lo vigente y avisa de lo terminado; si solo queda lo terminado, se omite con el motivo', async () => {
+		const { service, contexts } = build();
+
+		contexts[ACTIVE] = context({ items: [terminado('old-25', 25), vigente(), soporteRow()], scheduled_changes: [] });
+		contexts[ENDED] = context({ items: [terminado('old-25', 25)], invoices: [], scheduled_changes: [] });
+		const { data } = await service.previewScheduledChange({ ids: [ACTIVE, ENDED], change }, HOLDING, today);
+
+		expect(data.map((row) => [row.contract_number, row.can_save, row.items, row.items_ended, row.blockers])).toEqual([
+			['CTR-1', true, 2, 1, []],
+			['CTR-2', false, 0, 1, []],
+		]);
+		expect(data[1].skip_reason).toBe('"Licencia" terminó el 2026-08-31 y no se renovó: queda fuera (renuévalo o registra su baja)');
+	});
+
+	it('un ítem que termina antes de la fecha pero todavía corre sigue como siempre: el cambio rige al renovarse', async () => {
+		const { service } = build();
+		const [, row] = (await service.previewScheduledChange(dto, HOLDING, today)).data;
+
+		expect([row.contract_number, row.can_save, row.applies, row.items_ended]).toEqual(['CTR-2', true, 'on_renewal', 0]);
+	});
+});
+
+describe('ajuste de precio en lote: el mismo cambio ya aplicado no se guarda de nuevo (Aragón CTR-2026-108, S06664)', () => {
+	const applied = (overrides: Record<string, unknown> = {}) =>
+		({
+			id: 'p-0',
+			contract_item_id: null,
+			trigger: 'on_date',
+			effective_date: '2026-12-01',
+			next_effective_date: '2026-12-01',
+			kind: 'percent_uplift',
+			value: 5,
+			status: 'applied',
+			...overrides,
+		}) as never;
+
+	it('ya aplicado a todo el contrato → se omite con el motivo; con otro valor u otra fecha sí se guarda', async () => {
+		const { service, contexts } = build();
+
+		contexts[ACTIVE] = context({ scheduled_changes: [applied()] });
+		const [repeated] = (await service.previewScheduledChange({ ids: [ACTIVE], change }, HOLDING, today)).data;
+
+		expect([repeated.can_save, repeated.skip_reason]).toEqual([false, 'Ya se le aplicó este mismo cambio (mismo tipo, valor y fecha)']);
+		for (const other of [applied({ value: 4 }), applied({ effective_date: '2026-11-01' }), applied({ status: 'cancelled' })]) {
+			contexts[ACTIVE] = context({ scheduled_changes: [other] });
+			expect((await service.previewScheduledChange({ ids: [ACTIVE], change }, HOLDING, today)).data[0].can_save).toBe(true);
+		}
+	});
+
+	it('ya aplicado a un producto: el cambio de todo el contrato se guarda y, al aplicarse, va solo al resto', async () => {
+		const { service, contexts } = build();
+
+		contexts[ACTIVE] = context({ scheduled_changes: [applied({ contract_item_id: LICENCIA })] });
+		const [row] = (await service.previewScheduledChange({ ids: [ACTIVE], change }, HOLDING, today)).data;
+
+		// Solo Soporte (200 → 210): Licencia ya lo recibió.
+		expect([row.can_save, row.mrr_before, row.mrr_after, row.blockers]).toEqual([true, 1200, 1210, []]);
+	});
+});
+
 describe('cambio programado en lote solo para algunos productos (usuarias 13-11)', () => {
 	const PRODUCT_LICENCIA = 'a0000000-0000-4000-8000-000000000001';
 	const PRODUCT_SOPORTE = 'a0000000-0000-4000-8000-000000000002';

@@ -2,6 +2,8 @@
  * Reglas puras de los ítems del contrato (sin base de datos), para el 360 de Contratos v2.
  *
  * - `deriveItemStatus`: estado del ítem hoy.
+ * - `productLineAt`: **el producto en una fecha** (función única, 11-12): qué ítem lo representa ese día, qué filas facturan ese tramo
+ *   y en cuál se guarda un cambio programado.
  * - `buildItemGroups`: **ítem madre** (estado vigente por producto + cuenta). Port exacto de
  *   `sapira-ai/src/components/contratos/detail/components/ContractItemsSummary.tsx` y del §10 de
  *   `docs/v2-rediseno/manual-modificaciones-contratos.md`.
@@ -153,6 +155,12 @@ export interface ItemGroup {
 	root_item_id: string;
 	/** El producto + cuenta tiene otros grupos vigentes (varias madres): el front los distingue por cantidad y precio. */
 	split: boolean;
+	/**
+	 * Ítem donde se guarda un cambio programado del producto: el último tramo de su cadena de renovaciones (`productLineAt`). Con el
+	 * producto ya renovado y todavía vigente es el ítem de la renovación, no el que factura hoy (11-12: la pantalla mandaba el vigente y
+	 * la API lo rechazaba). La pantalla usa este dato; no lo deduce.
+	 */
+	pact_item_id: string;
 	next_invoice: { id: string; issue_date: string | null; amount: number; matches: boolean } | null;
 	/**
 	 * Inicio del próximo período por emitir del producto que todavía no empieza (el primero posterior a hoy); null si no hay. Es la fecha
@@ -203,7 +211,7 @@ type GroupableItem = Pick<
 	| 'related_item_id'
 	| 'currency'
 > &
-	Partial<Pick<ContractItem, 'renews_item_id' | 'adjustment_kind'>>;
+	Partial<Pick<ContractItem, 'renews_item_id' | 'renewed_by_item_id' | 'adjustment_kind'>>;
 
 const num = (value: unknown) => Number(value) || 0;
 
@@ -218,6 +226,99 @@ export const isProductAdjustment = (item: { categoria?: string | null; related_i
 
 /** La misma regla en SQL, sobre el alias de `contract_items` que se indique. */
 export const productAdjustmentSql = (alias: string) => `(${alias}.related_item_id IS NOT NULL AND COALESCE(${alias}.categoria, '') = 'UPSELL')`;
+
+type ProductLineItem = Pick<ContractItem, 'id' | 'start_date' | 'end_date' | 'churn_date' | 'related_item_id'> &
+	Partial<Pick<ContractItem, 'renews_item_id' | 'renewed_by_item_id'>>;
+
+/** El producto en una fecha: resultado de `productLineAt`. */
+export interface ProductLine<T> {
+	/** Ítem base que factura el producto en la fecha: el tramo de la cadena de renovaciones que la contiene. */
+	item: T;
+	/** Las filas que facturan ese tramo: el ítem base y los ajustes (de precio o cantidad) que cuelgan de él. */
+	item_ids: string[];
+	/** Todos los tramos del producto, del primero al último (solo ítems base; cada renovación es un tramo). */
+	chain_ids: string[];
+	/** Último tramo: donde se guarda un cambio programado y el que sigue cuando el producto se vuelve a renovar. */
+	head_item_id: string;
+	/** Límites del tramo de la fecha (inicio y fin del ítem base). */
+	start_date: string | null;
+	end_date: string | null;
+	/** En la fecha el producto ya no factura: su último tramo terminó antes y nadie lo renovó ni registró su baja. */
+	ended: boolean;
+}
+
+/**
+ * **El producto en una fecha** (función única, Domi 11-12; `docs/cambios/producto-en-una-fecha-11-12.md`). Un producto del contrato son
+ * varias filas: cada renovación crea un ítem nuevo (`renews_item_id` / `renewed_by_item_id`) y cada ajuste de precio o cantidad, un ítem de
+ * diferencia (`related_item_id`). Esta función responde, a partir de **cualquier** fila del producto, qué ítem lo representa en `date`:
+ *
+ * - sube del ajuste a su ítem base y arma la cadena de renovaciones completa (hacia atrás y hacia adelante);
+ * - el tramo de la fecha es el último que ya empezó ese día (antes del primero, el primero);
+ * - `item_ids` son solo las filas de **ese** tramo: con el producto renovado y todavía vigente, el ítem de 2026 y el de 2027 son dos
+ *   tramos y cada uno tiene sus facturas (mezclarlos dejaba el aumento como línea aparte);
+ * - `head_item_id` es el último tramo: ahí se guarda un cambio programado.
+ *
+ * Cada módulo resolvía esto por su cuenta (cambios programados, línea única, lote, revertir, consumos, "Aplica a"). Nace en los puntos de
+ * la entrega del 11-12; el resto se pasa a ella en las siguientes. No calcula cantidad ni precio vigente: eso sigue en `buildItemGroups`
+ * y `currentListPrice` hasta que esos módulos migren.
+ */
+export function productLineAt<T extends ProductLineItem>(items: T[], itemId: string, date: string): ProductLine<T> | null {
+	const byId = new Map(items.map((item) => [item.id, item]));
+	const baseOf = (item: T): T => {
+		let current = item;
+
+		for (let depth = 0; depth < 50; depth += 1) {
+			const parent = current.related_item_id ? byId.get(current.related_item_id) : undefined;
+
+			if (!parent || parent.id === item.id) break;
+			current = parent;
+		}
+
+		return current;
+	};
+	const start = byId.get(itemId);
+
+	if (!start) return null;
+	const base = baseOf(start);
+	const isBase = (item: T) => !item.related_item_id || !byId.has(item.related_item_id);
+	const chain: T[] = [base];
+	const seen = new Set([base.id]);
+
+	// Hacia atrás: el ítem que este renovó. El vínculo puede venir de cualquiera de los dos lados (datos anteriores traen solo uno).
+	for (let depth = 0; depth < 50; depth += 1) {
+		const first = chain[0];
+		const previous =
+			(first.renews_item_id ? byId.get(first.renews_item_id) : undefined) ??
+			items.find((item) => item.renewed_by_item_id === first.id && isBase(item));
+
+		if (!previous || seen.has(previous.id)) break;
+		seen.add(previous.id);
+		chain.unshift(baseOf(previous));
+	}
+	// Hacia adelante: el ítem que lo renovó.
+	for (let depth = 0; depth < 50; depth += 1) {
+		const last = chain[chain.length - 1];
+		const next =
+			(last.renewed_by_item_id ? byId.get(last.renewed_by_item_id) : undefined) ??
+			items.find((item) => item.renews_item_id === last.id && isBase(item));
+
+		if (!next || seen.has(next.id)) break;
+		seen.add(next.id);
+		chain.push(next);
+	}
+	const head = chain[chain.length - 1];
+	const item = [...chain].reverse().find((row) => !row.start_date || row.start_date <= date) ?? chain[0];
+
+	return {
+		item,
+		item_ids: [item.id, ...items.filter((row) => row.id !== item.id && baseOf(row).id === item.id).map((row) => row.id)],
+		chain_ids: chain.map((row) => row.id),
+		head_item_id: head.id,
+		start_date: item.start_date ?? null,
+		end_date: item.end_date ?? null,
+		ended: Boolean(head.end_date && head.end_date < date && !head.churn_date),
+	};
+}
 
 /** Ajuste (delta) = categoría UPSELL, DOWNSELL o el espejo CHURN de una baja total. */
 const isDelta = (item: GroupableItem) => item.categoria === 'UPSELL' || item.categoria === 'DOWNSELL' || item.categoria === 'CHURN';
@@ -378,6 +479,7 @@ export const buildItemGroups = <T extends GroupableItem>(
 			item_ids: groupItems.map((item) => item.id),
 			root_item_id: root,
 			split,
+			pact_item_id: productLineAt(groupItems, root, today)?.head_item_id ?? root,
 			next_invoice: nextInvoice,
 			next_period_start: nextPeriodStart,
 			price: shared?.price ?? null,
