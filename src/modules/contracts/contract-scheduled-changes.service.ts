@@ -16,6 +16,7 @@ import {
 	insertScheduledChange,
 	loadScheduledChanges,
 	nextEffectiveOf,
+	pactItemOf,
 	type PactItemRef,
 	rowToScheduledChange,
 	SCHEDULED_CHANGE_CODES,
@@ -121,7 +122,8 @@ export class ContractScheduledChangesService {
 		return await this.transaction(async (runner) => {
 			const items = await this.openContractItems(runner, contract.id, holdingId);
 			const itemId = dto.contract_item_id ?? (dto.item_key && UUID.test(dto.item_key) ? dto.item_key : null);
-			const item = itemId ? (items.find((row) => row.id === itemId) ?? null) : null;
+			// Producto ya renovado: el cambio se guarda en el ítem de su renovación (`pactItemOf`, 11-12).
+			const item = pactItemOf(items, itemId, todayFor(await holdingTimezone(this.dataSource, holdingId)));
 			const errors = scheduledChangeErrors(dto, 'body', item, Boolean(itemId || dto.item_key));
 
 			if (errors.length) throw codedValidationException(errors);
@@ -161,13 +163,12 @@ export class ContractScheduledChangesService {
 	/** Simulación de un pacto todavía no guardado sobre un contexto ya cargado (la usa también el ajuste de precio en lote). */
 	previewFor(ctx: ChangeContext, dto: CreateScheduledChangeDto): ChangePreview {
 		const itemId = dto.contract_item_id ?? (dto.item_key && UUID.test(dto.item_key) ? dto.item_key : null);
-		const item = itemId ? (ctx.items.find((row) => row.id === itemId) ?? null) : null;
-		const errors = scheduledChangeErrors(
-			dto,
-			'body',
-			item ? { ...item, is_recurring: item.is_recurring !== false } : null,
-			Boolean(itemId || dto.item_key)
+		const item = pactItemOf(
+			ctx.items.map((row) => ({ ...row, is_recurring: row.is_recurring !== false })),
+			itemId,
+			ctx.today
 		);
+		const errors = scheduledChangeErrors(dto, 'body', item, Boolean(itemId || dto.item_key));
 
 		if (errors.length) throw codedValidationException(errors);
 		const pact: ScheduledChangeRow = {
@@ -214,7 +215,7 @@ export class ContractScheduledChangesService {
 			const items = await this.openContractItems(runner, contract.id, holdingId);
 			const merged: CreateScheduledChangeDto = { ...scheduledChangeToDto(current), ...dto, item_key: undefined };
 			const itemId = dto.contract_item_id !== undefined ? dto.contract_item_id : current.contract_item_id;
-			const item = itemId ? (items.find((row) => row.id === itemId) ?? null) : null;
+			const item = pactItemOf(items, itemId, todayFor(await holdingTimezone(this.dataSource, holdingId)));
 			const errors = scheduledChangeErrors(merged, 'body', item, Boolean(itemId));
 
 			if (errors.length) throw codedValidationException(errors);
@@ -495,7 +496,8 @@ export class ContractScheduledChangesService {
 
 		if (!contract) throw new NotFoundException('Contrato no encontrado');
 		const rows = (await runner.query(
-			`SELECT id, product_name, is_recurring, churn_date::text AS churn_date, renewed_by_item_id, categoria, end_date::text AS end_date
+			`SELECT id, product_name, is_recurring, churn_date::text AS churn_date, renewed_by_item_id, categoria, end_date::text AS end_date,
+				start_date::text AS start_date, renews_item_id, related_item_id
 			FROM contract_items WHERE contract_id = $1 AND holding_id = $2`,
 			[contractId, holdingId]
 		)) as Row[];
@@ -524,6 +526,10 @@ export class ContractScheduledChangesService {
 			churn_date: toText(row.churn_date),
 			renewed_by_item_id: toText(row.renewed_by_item_id),
 			categoria: toText(row.categoria),
+			renews_item_id: toText(row.renews_item_id),
+			related_item_id: toText(row.related_item_id),
+			start_date: toText(row.start_date),
+			end_date: toText(row.end_date),
 		}));
 	}
 

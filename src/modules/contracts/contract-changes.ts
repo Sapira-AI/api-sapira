@@ -38,6 +38,7 @@ import {
 	itemPricing,
 	monthsBetween,
 	nextPeriodStart,
+	periodStartOnOrAfter,
 	type PreviewInvoice,
 	type PreviewLine,
 	pricedMonthlyEquivalent,
@@ -59,6 +60,7 @@ import {
 	isProductAdjustment,
 	type ItemGroup,
 	type PendingInvoiceLine,
+	productLineAt,
 } from './contract-items';
 import { type ContractDerivedStatus, deriveContractStatus, isItemPausedOn, type StatusPause } from './contract-status';
 import {
@@ -5424,17 +5426,30 @@ function quantityUpsellMerge(
 	groupIds: Set<string>,
 	start: string,
 	frontier: string | undefined,
-	anchor: number
+	anchor: number,
+	/** Fin del tramo del producto que factura este ítem (`productLineAt`): las líneas posteriores son de su renovación, otro tramo. */
+	until: string | null = null
 ): { head_end: string | null; rows: Array<{ invoice: ChangeInvoiceRow; base: ChangeInvoiceLineRow; others: ChangeInvoiceLineRow[] }> } | null {
-	const next = nextPeriodStart(engineShape(item), anchor, start) ?? start;
+	// El primer período del ítem también cuenta como inicio de período (11-12, CTR-2026-193): un aumento que parte el mismo día que el ítem
+	// (el de una renovación, o uno nuevo) no tiene tramo previo. Con `nextPeriodStart`, que excluye el primero, ese período quedaba como
+	// "tramo previo" y su diferencia salía como línea aparte en la factura siguiente.
+	const next = periodStartOnOrAfter(engineShape(item), anchor, start) ?? start;
 	const headEnd =
 		[next !== start ? addDays(next, -1) : null, frontier && start <= frontier ? frontier : null]
 			.filter((day): day is string => Boolean(day))
 			.sort()
 			.at(-1) ?? null;
 	const from = headEnd ? addDays(headEnd, 1) : start;
+	// Solo las facturas del tramo de este ítem (11-12, CTR-2026-193): con el producto ya renovado y todavía vigente, las Por Emitir del año
+	// siguiente llevan la línea del ítem de la renovación, no la de este. Mirarlas hacía fallar la regla "una línea del ítem por factura" y
+	// el aumento de lo que le queda a este ítem entraba como línea aparte. El ítem de la renovación actualiza las suyas en su propia pasada.
 	const scoped = (line: ChangeInvoiceLineRow) =>
-		Boolean(line.contract_item_id && groupIds.has(line.contract_item_id) && (line.billing_period_start ?? '') >= from);
+		Boolean(
+			line.contract_item_id &&
+				groupIds.has(line.contract_item_id) &&
+				(line.billing_period_start ?? '') >= from &&
+				(!until || (line.billing_period_start ?? '') <= until)
+		);
 	const holders = ctx.invoices.filter(
 		(invoice) =>
 			invoice.status !== 'Cancelada' && !invoice.voided && !/^(NC|ND)$/i.test(invoice.document_type ?? '') && invoice.lines.some(scoped)
@@ -5503,6 +5518,8 @@ export function planItemChange(ctx: ChangeContext, req: ContractChangeRequestDto
 	/** Rebajas con fecha anterior a facturas emitidas en modo `compensate_next`: se compensan al final, con todas las líneas ya reescritas. */
 	const retroactiveDownsells: CompensationInput[] = [];
 	const productChanges: ProductChange[] = [];
+	/** Ítems cuyo cambio de MRR ya se sumó al evento (para no contar dos veces un producto con dos tramos). */
+	const mrrCounted = new Set<string>();
 	let mrrDelta = 0;
 
 	p.assertState();
@@ -5636,7 +5653,22 @@ export function planItemChange(ctx: ChangeContext, req: ContractChangeRequestDto
 
 		if (overIssued) p.extras.issued_compensation_available = true;
 		if (((delta.categoria === 'DOWNSELL' && !prorated) || pricedSpec) && !retroactive) {
-			const next = nextPeriodStart(engineShape(item), itemAnchor, effective) ?? effective;
+			// La fecha es el inicio del ítem y su primer período todavía no se emite (11-12: el ítem de una renovación, que parte ese día): el
+			// cambio rige desde ahí. Con el primer período ya emitido, como siempre: desde el siguiente.
+			const firstPeriodIssued = ctx.invoices
+				.filter(isIssued)
+				.some((invoice) =>
+					invoice.lines.some(
+						(line) =>
+							line.contract_item_id === item.id &&
+							(line.billing_period_start ?? '') <= effective &&
+							(line.billing_period_end ?? '') >= effective
+					)
+				);
+			const next =
+				(effective === item.start_date && !firstPeriodIssued
+					? periodStartOnOrAfter(engineShape(item), itemAnchor, effective)
+					: nextPeriodStart(engineShape(item), itemAnchor, effective)) ?? effective;
 
 			if (next !== effective)
 				p.warn(
@@ -5756,8 +5788,18 @@ export function planItemChange(ctx: ChangeContext, req: ContractChangeRequestDto
 
 		// Facturas: línea neta (obligatoria en downsell, opcional en upsell, S3-14) o línea propia del delta (upsell). Con consumo registrado
 		// en alguna Por Emitir del ítem la línea es neta: la cantidad consumida se conserva y se tarifa al precio nuevo (nunca la base).
+		// El tramo del producto que factura este ítem (`productLineAt`, 11-12). Con el producto ya renovado y todavía vigente, el grupo trae
+		// también el ítem de la renovación: sus líneas (las del año siguiente) son otro tramo y las reescribe su propia pasada. Sin este
+		// límite, la pasada del ítem vigente las miraba como propias (línea aparte en el aumento; líneas quitadas en la rebaja).
+		const segment = productLineAt(ctx.items, item.id, start);
+		const segmentEnd = (segment?.item.id === item.id ? segment.end_date : item.end_date) ?? null;
 		const inScope = (line: ChangeInvoiceLineRow) =>
-			Boolean(line.contract_item_id && groupIds.has(line.contract_item_id) && (line.billing_period_start ?? '') >= start);
+			Boolean(
+				line.contract_item_id &&
+					groupIds.has(line.contract_item_id) &&
+					(line.billing_period_start ?? '') >= start &&
+					(!segmentEnd || (line.billing_period_start ?? '') <= segmentEnd)
+			);
 		const withConsumption = ctx.invoices
 			.filter(isEditablePending)
 			.some((invoice) => !isPartialBilled(invoice) && invoice.lines.some((line) => inScope(line) && isConsumptionLine(line)));
@@ -5774,7 +5816,8 @@ export function planItemChange(ctx: ChangeContext, req: ContractChangeRequestDto
 		// en las Por Emitir (44 → 45; 6 × 12,672 → 6 × 14,52). No entra una línea aparte por la diferencia. Solo los días que no caben en
 		// una línea que se pueda reescribir (el resto de un período ya emitido o ya empezado) van como línea propia prorrateada, como
 		// siempre. `net_line: false` en el pedido pide la línea aparte a propósito.
-		const candidate = netLine || ref.net_line === false ? null : quantityUpsellMerge(ctx, item, groupIds, start, frontier, itemAnchor);
+		const candidate =
+			netLine || ref.net_line === false ? null : quantityUpsellMerge(ctx, item, groupIds, start, frontier, itemAnchor, segmentEnd);
 		// Multimoneda con tramo previo: la línea propia del tramo se suma a una Por Emitir que valoriza por línea; va como antes.
 		const merge = candidate && !(candidate.head_end && p.multicurrency) ? candidate : null;
 		// Como el motor de facturas: cantidad × unitario × (1 − descuento) × meses, redondeado una vez. Desde el mensual a 2 decimales
@@ -5821,7 +5864,12 @@ export function planItemChange(ctx: ChangeContext, req: ContractChangeRequestDto
 		});
 		categories.add(delta.categoria);
 		subtypes.add(bothAxes ? 'RENEGOTIATION' : delta.quantity_delta !== 0 ? 'quantity' : 'price');
-		mrrDelta += p.toContract(delta.mrr_delta, item.currency, item.start_date ?? start);
+		// Producto ya renovado y todavía vigente (11-12, CTR-2026-193): el ítem vigente y el de su renovación son el mismo producto en dos
+		// tramos. El cambio va a los dos, pero el MRR del producto se mueve una vez (el evento decía +3,90 por un aumento de +1,95).
+		const continuesCounted = ctx.items.some((row) => renewedIds.has(row.id) && row.renewed_by_item_id === item.id && mrrCounted.has(row.id));
+
+		if (!continuesCounted) mrrDelta += p.toContract(delta.mrr_delta, item.currency, item.start_date ?? start);
+		mrrCounted.add(item.id);
 		const newItem: NewItemRow = {
 			...adjustmentMark(kind, unitNew, pct),
 			key: p.newKey(),

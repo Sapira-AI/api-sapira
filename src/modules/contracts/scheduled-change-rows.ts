@@ -4,6 +4,7 @@
  */
 
 import { BILLING_FREQUENCY_MONTHS, type BillingFrequency } from './billing-engine';
+import { productLineAt } from './contract-items';
 
 import type { CreateScheduledChangeDto } from './dtos/contract-scheduled-changes.dto';
 import type { CodedFieldError } from './multicurrency';
@@ -31,6 +32,11 @@ export interface ScheduledChangeRow {
 	index_lag_months: number;
 	rounding: 'none' | 'unit_2' | 'unit_0' | 'monthly_0';
 	status: 'scheduled' | 'applied' | 'skipped' | 'cancelled';
+	/**
+	 * Ítems que tocó el cambio al aplicarse (`items_affected` del evento que lo aplicó); null si no se aplicó o el evento no los trae. Sirve
+	 * para saber a qué productos alcanzó de verdad un cambio de alcance contrato (reajuste repetido, 11-12).
+	 */
+	applied_item_ids?: string[] | null;
 }
 
 /** Frecuencia (texto) de un número de meses (`kind = billing_frequency`: valor = meses). */
@@ -70,13 +76,15 @@ export const SCHEDULED_CHANGE_SELECT = `SELECT sc.id, sc.contract_id, sc.contrac
 		sc.effective_date::text AS effective_date, sc.anchor_date::text AS anchor_date, sc.interval_months,
 		sc.next_effective_date::text AS next_effective_date, sc.kind, sc.value, sc.index_code, sc.index_base_date::text AS index_base_date,
 		sc.index_base_value, sc.index_lag_months, sc.rounding, sc.status, sc.status_reason, sc.status_changed_by, sc.applied_event_id,
-		sc.applied_at, sc.applied_value, sc.origin, sc.notes, sc.created_by, sc.created_at, sc.updated_at, ci.product_name
+		sc.applied_at, sc.applied_value, sc.origin, sc.notes, sc.created_by, sc.created_at, sc.updated_at, ci.product_name,
+		(SELECT e.items_affected FROM contract_lifecycle_events e WHERE e.id = sc.applied_event_id AND e.holding_id = sc.holding_id) AS applied_item_ids
 	FROM contract_scheduled_changes sc
 	LEFT JOIN contract_items ci ON ci.id = sc.contract_item_id`;
 
 export function rowToScheduledChange(row: Row): ScheduledChangeView {
 	const origin =
 		typeof row.origin === 'string' ? (JSON.parse(row.origin) as Record<string, unknown>) : ((row.origin as Record<string, unknown>) ?? {});
+	const affected = typeof row.applied_item_ids === 'string' ? (JSON.parse(row.applied_item_ids) as unknown) : row.applied_item_ids;
 
 	return {
 		id: String(row.id),
@@ -103,6 +111,7 @@ export function rowToScheduledChange(row: Row): ScheduledChangeView {
 		applied_event_id: toText(row.applied_event_id),
 		applied_at: isoTime(row.applied_at),
 		applied_value: toNullableNumber(row.applied_value),
+		applied_item_ids: Array.isArray(affected) && affected.length ? affected.map((id) => String(id)) : null,
 		origin,
 		notes: toText(row.notes),
 		created_by: toText(row.created_by),
@@ -151,6 +160,34 @@ export interface PactItemRef {
 	churn_date?: string | null;
 	renewed_by_item_id?: string | null;
 	categoria?: string | null;
+	/** Para ubicar el producto en su cadena de renovaciones (`pactItemOf`). */
+	renews_item_id?: string | null;
+	related_item_id?: string | null;
+	start_date?: string | null;
+	end_date?: string | null;
+}
+
+/**
+ * Ítem donde se guarda un cambio programado (11-12): si el que llega ya fue renovado, el último tramo de su producto (`productLineAt`),
+ * que es el que recibe el cambio; el ítem que todavía factura lo recibe igual por lo que le queda (`pactApplication`). Antes la API
+ * respondía "ya fue renovado: pacta sobre el ítem de la renovación" y la pantalla solo ofrecía el ítem vigente.
+ */
+export function pactItemOf<T extends PactItemRef>(items: T[], itemId: string | null | undefined, today: string): T | null {
+	const item = itemId ? (items.find((row) => row.id === itemId) ?? null) : null;
+
+	if (!item?.renewed_by_item_id) return item;
+	const refs = items.map((row) => ({
+		id: row.id,
+		start_date: row.start_date ?? null,
+		end_date: row.end_date ?? null,
+		churn_date: row.churn_date ?? null,
+		related_item_id: row.related_item_id ?? null,
+		renews_item_id: row.renews_item_id ?? null,
+		renewed_by_item_id: row.renewed_by_item_id ?? null,
+	}));
+	const head = productLineAt(refs, item.id, today)?.head_item_id;
+
+	return items.find((row) => row.id === head) ?? item;
 }
 
 /**
@@ -172,7 +209,8 @@ export function scheduledChangeErrors(
 		errors.push({ field: `${field}.contract_item_id`, message: `"${item.product_name}" tiene una baja registrada` });
 	if (item && item.renewed_by_item_id)
 		errors.push({ field: `${field}.contract_item_id`, message: `"${item.product_name}" ya fue renovado: pacta sobre el ítem de la renovación` });
-	if (dto.trigger === 'on_date' && !dto.effective_date) errors.push({ field: `${field}.effective_date`, message: 'Indica desde qué mes rige el cambio' });
+	if (dto.trigger === 'on_date' && !dto.effective_date)
+		errors.push({ field: `${field}.effective_date`, message: 'Indica desde qué mes rige el cambio' });
 	if (dto.trigger === 'every_n_months') {
 		if (!dto.anchor_date) errors.push({ field: `${field}.anchor_date`, message: 'Indica desde qué mes se repite el cambio' });
 		if (!(Number(dto.interval_months) > 0)) errors.push({ field: `${field}.interval_months`, message: 'Indica cada cuántos meses se repite' });
