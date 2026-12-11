@@ -6,9 +6,9 @@ import { holdingTimezone } from '@/core/utils/holding-preferences';
 import { todayFor } from './business-date';
 import { type ChangeContext, type ChangeItemRow } from './contract-changes';
 import { ContractChangesService } from './contract-changes.service';
-import { productAdjustmentSql } from './contract-items';
+import { productAdjustmentSql, productLineAt } from './contract-items';
 import { ContractScheduledChangesService } from './contract-scheduled-changes.service';
-import { hasPriceModel } from './scheduled-changes';
+import { appliedTwinOf, hasPriceModel } from './scheduled-changes';
 
 import type { BulkAutoRenewDto, BulkScheduledChangeDto } from './dtos/bulk-contracts.dto';
 import type { ContractChangeRequestDto } from './dtos/contract-changes.dto';
@@ -43,6 +43,8 @@ export interface BulkScheduledChangeRow {
 	items: number;
 	/** Ítems con modelo de precio (tramos, consumo): no entran en el reajuste. */
 	items_excluded: number;
+	/** Ítems que terminaron sin renovarse ni registrar su baja: quedan fuera (S07273, 11-12); el motivo va en `warnings`. */
+	items_ended: number;
 	/** Con filtro de productos: nombres de los ítems que reciben el cambio (null = todo el contrato). */
 	products: string[] | null;
 	mrr_before: number | null;
@@ -71,7 +73,9 @@ export interface BulkAutoRenewRow {
  * - **Programar cambio**: el mismo cambio futuro del 360 (`contract_scheduled_changes`, alcance contrato) en cada contrato. En una fecha,
  *   cada ítem lo toma desde su primer período en o después de ella (lo ya facturado no se ajusta); si el contrato termina antes, rige al
  *   renovarse (`on_renewal`). Un reajuste de precio no toca ítems con modelo de precio. El job diario lo aplica solo. Con `product_ids`
- *   (usuarias 13-11) el cambio va solo a los ítems de esos productos: un cambio de alcance ítem por cada uno.
+ *   (usuarias 13-11) el cambio va solo a los ítems de esos productos: un cambio de alcance ítem por cada uno. Un ítem que **ya terminó**
+ *   sin renovarse ni registrar su baja queda fuera con su motivo (S07273, 11-12: recibía un cambio "al renovar" que nunca se aplicaba), y
+ *   no se guarda un cambio que ya se aplicó igual (mismo tipo, valor y fecha) al mismo producto.
  * - **Renovación automática**: enciende o apaga `auto_renew` de los ítems recurrentes vigentes (cambio `billing_conditions`); encendida,
  *   el job `contracts-auto-renewal` renueva 30 días antes del fin.
  * Vista previa por contrato sin escribir; al guardar, cada contrato va en su propia transacción (uno que falla no detiene al resto).
@@ -161,6 +165,7 @@ export class ContractBulkChangesService {
 			effective_date: null,
 			items: 0,
 			items_excluded: 0,
+			items_ended: 0,
 			products: null,
 			mrr_before: null,
 			mrr_after: null,
@@ -182,7 +187,7 @@ export class ContractBulkChangesService {
 		} catch (error) {
 			return skip(messageOf(error));
 		}
-		const live = ctx.items.filter(
+		const open = ctx.items.filter(
 			(item: ChangeItemRow) =>
 				item.is_recurring !== false &&
 				!REMOVAL_CATEGORIES.has(item.categoria ?? '') &&
@@ -193,12 +198,27 @@ export class ContractBulkChangesService {
 		);
 		// Filtro de productos (usuarias 13-11): el cambio va solo a los ítems de esos productos.
 		const productIds = dto.product_ids?.length ? new Set(dto.product_ids) : null;
-		const inScope = productIds ? live.filter((item) => item.product_id && productIds.has(item.product_id)) : live;
+		const wanted = (item: ChangeItemRow) => !productIds || Boolean(item.product_id && productIds.has(item.product_id));
+		// Terminó sin renovarse ni registrar su baja (S07273, 11-12): ya no factura. Antes recibía el cambio "al renovar", que no se aplica
+		// nunca si nadie lo renueva; ahora queda fuera y la fila lo dice.
+		const isEnded = (item: ChangeItemRow) => Boolean(productLineAt(ctx.items, item.id, today)?.ended);
+		const live = open.filter((item) => !isEnded(item));
+		const ended = open.filter((item) => isEnded(item) && wanted(item));
+		const endedNote = ended.length
+			? `${[...new Set(ended.map((item) => `"${item.product_name ?? 'Producto'}"`))].join(', ')} terminó el ${ended
+					.map((item) => item.end_date)
+					.sort()
+					.at(-1)} y no se renovó: queda fuera (renuévalo o registra su baja)`
+			: null;
+		const inScope = live.filter(wanted);
+
+		base.items_ended = ended.length;
 		// Un reajuste de precio no toca los ítems con modelo de precio (su valor sale de su tarifa).
 		const adjustable = priceKind ? inScope.filter((item) => !hasPriceModel(item)) : inScope;
 
 		base.items = adjustable.length;
 		base.items_excluded = inScope.length - adjustable.length;
+		if (!inScope.length && endedNote) return skip(endedNote);
 		if (!live.length) return skip('No tiene ítems recurrentes vigentes');
 		if (!inScope.length) return skip('No tiene ítems vigentes de los productos elegidos');
 		if (!adjustable.length)
@@ -210,9 +230,19 @@ export class ContractBulkChangesService {
 		const date = change.trigger === 'on_date' ? (change.effective_date ?? null) : null;
 		const notes = change.notes?.trim() || 'Cambio programado guardado en lote';
 		// "En una fecha" con el ítem (o el contrato) terminando antes: el cambio rige al renovarse (un solo evento, la renovación con el valor nuevo).
+		let alreadyApplied = false;
 		const pactFor = (items: ChangeItemRow[], itemId: string | null): CreateScheduledChangeDto | null => {
 			const endsBefore = Boolean(date) && items.every((item) => item.end_date && item.end_date < date!);
 			const trigger = endsBefore ? 'on_renewal' : change.trigger;
+			// El mismo cambio (tipo, valor y fecha) ya aplicado a todos los productos del alcance: guardarlo de nuevo lo duplicaría (11-12).
+			const twinDate = trigger === 'on_date' ? date : trigger === 'every_n_months' ? (change.anchor_date ?? null) : null;
+			const twin = { kind: change.kind, value: Number(change.value), date: twinDate };
+
+			if (items.every((item) => appliedTwinOf(ctx.items, ctx.scheduled_changes ?? [], twin, item.id))) {
+				alreadyApplied = true;
+
+				return null;
+			}
 			const duplicate = (ctx.scheduled_changes ?? []).find(
 				(pact) =>
 					pact.status === 'scheduled' &&
@@ -238,7 +268,12 @@ export class ContractBulkChangesService {
 			: [{ items: adjustable, itemId: null }];
 		const pacts = scopes.map((scope) => pactFor(scope.items, scope.itemId)).filter((pact): pact is CreateScheduledChangeDto => Boolean(pact));
 
-		if (!pacts.length) return skip('Ya tiene un cambio programado igual (mismo tipo y momento)');
+		if (!pacts.length)
+			return skip(
+				alreadyApplied
+					? 'Ya se le aplicó este mismo cambio (mismo tipo, valor y fecha)'
+					: 'Ya tiene un cambio programado igual (mismo tipo y momento)'
+			);
 		const scoped = productIds ? adjustable.filter((item) => pacts.some((pact) => pact.contract_item_id === item.id)) : adjustable;
 
 		try {
@@ -265,11 +300,12 @@ export class ContractBulkChangesService {
 					mrr_before: round2(before),
 					mrr_after: round2(before + delta),
 					blockers: unique(previews.flatMap((preview) => preview.blockers.map((blocker) => blocker.message))),
-					warnings: unique(
-						previews.flatMap((preview) =>
+					warnings: unique([
+						...(endedNote ? [endedNote] : []),
+						...previews.flatMap((preview) =>
 							preview.warnings.filter((warning) => warning.code !== 'generator').map((warning) => warning.message)
-						)
-					),
+						),
+					]),
 				},
 			};
 		} catch (error) {

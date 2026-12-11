@@ -673,6 +673,18 @@ export const nextPeriodStart = (
 ): string | null =>
 	itemPeriods(item, anchor).find((period) => period.period_start >= date && period.period_start > item.start_date)?.period_start ?? null;
 
+/**
+ * Inicio de período del ítem en o después de `date`, **incluido el primero** (el que parte con el ítem). `nextPeriodStart` lo excluye
+ * porque ubica un corte *dentro* del ítem (cortar en su inicio no deja nada antes). Quien pregunta "¿esta fecha ya es un inicio de
+ * período?" necesita contar también el primero: un aumento que parte el mismo día que el ítem (el de una renovación, 11-12) no tiene
+ * tramo previo.
+ */
+export const periodStartOnOrAfter = (
+	item: Pick<BillingEngineItem, 'start_date' | 'end_date' | 'term_months' | 'billing_frequency' | 'billing_method' | 'billing_anchor_day'>,
+	anchor: number,
+	date: string
+): string | null => itemPeriods(item, anchor).find((period) => period.period_start >= date)?.period_start ?? null;
+
 // ------------------------------------------------------------------ glosa
 
 /** Glosa de la línea: `PRODUCTO Cuenta X - Periodo dd/mm/aaaa a dd/mm/aaaa`, solo guion ASCII. */

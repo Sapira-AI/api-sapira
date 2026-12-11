@@ -1,4 +1,4 @@
-import { buildItemGroups, type ContractItem, deriveItemStatus, type PricedItemFields } from './contract-items';
+import { buildItemGroups, type ContractItem, deriveItemStatus, type PricedItemFields, productLineAt } from './contract-items';
 
 const today = '2026-09-25';
 
@@ -538,5 +538,98 @@ describe('buildItemGroups (ítem madre)', () => {
 			expect(group.quantity).toBe(3);
 			expect(group.unit_effective).toBe(10);
 		});
+	});
+});
+
+/**
+ * El producto en una fecha (función única, 11-12). Forma de S07273 (SimpliRoute): un PATHFINDER+ de 1 unidad (01-09 → 31-12-2026) con una
+ * ampliación de cantidad desde el 25-11 y un ajuste de precio desde el 01-12, renovado en un ítem de 2 unidades para 2027; y otro
+ * PATHFINDER+ de 25 unidades que terminó el 31-08 sin renovarse (otra madre del mismo producto).
+ */
+describe('productLineAt (el producto en una fecha)', () => {
+	const base = item({ id: 'base', start_date: '2026-09-01', end_date: '2026-12-31', renewed_by_item_id: 'ren' });
+	const ampliacion = item({
+		id: 'up-qty',
+		categoria: 'UPSELL',
+		related_item_id: 'base',
+		adjustment_kind: 'quantity',
+		start_date: '2026-11-25',
+		end_date: '2026-12-31',
+		renewed_by_item_id: 'ren',
+	});
+	const precio = item({
+		id: 'up-price',
+		categoria: 'UPSELL',
+		related_item_id: 'base',
+		adjustment_kind: 'price',
+		start_date: '2026-12-01',
+		end_date: '2026-12-31',
+	});
+	const renovacion = item({ id: 'ren', categoria: 'RENEWAL', start_date: '2027-01-01', end_date: '2027-12-31', renews_item_id: 'base' });
+	const ajusteRenovacion = item({ id: 'ren-up', categoria: 'UPSELL', related_item_id: 'ren', start_date: '2027-01-01', end_date: '2027-12-31' });
+	const terminado = item({ id: 'old', categoria: 'RENEWAL', quantity: 25, start_date: '2026-08-01', end_date: '2026-08-31' });
+	const items = [terminado, base, ampliacion, precio, renovacion, ajusteRenovacion];
+
+	it('producto ya renovado y todavía vigente: en diciembre lo representa el ítem de 2026; en enero, el de su renovación', () => {
+		expect(productLineAt(items, 'base', '2026-12-11')).toMatchObject({
+			item: { id: 'base' },
+			item_ids: ['base', 'up-qty', 'up-price'],
+			chain_ids: ['base', 'ren'],
+			head_item_id: 'ren',
+			start_date: '2026-09-01',
+			end_date: '2026-12-31',
+			ended: false,
+		});
+		expect(productLineAt(items, 'base', '2027-01-01')).toMatchObject({
+			item: { id: 'ren' },
+			item_ids: ['ren', 'ren-up'],
+			start_date: '2027-01-01',
+			end_date: '2027-12-31',
+		});
+	});
+
+	it('da lo mismo por cuál fila del producto se pregunte: el ítem de 2026, uno de sus ajustes o el de la renovación', () => {
+		const answers = ['base', 'up-qty', 'up-price', 'ren', 'ren-up'].map((id) => productLineAt(items, id, '2026-12-11'));
+
+		for (const answer of answers) expect(answer).toMatchObject({ item: { id: 'base' }, head_item_id: 'ren', chain_ids: ['base', 'ren'] });
+	});
+
+	it('antes del primer tramo responde el primero; otra madre del mismo producto es otro producto', () => {
+		expect(productLineAt(items, 'ren', '2026-01-01')).toMatchObject({ item: { id: 'base' } });
+		expect(productLineAt(items, 'old', '2026-12-11')).toMatchObject({
+			item: { id: 'old' },
+			item_ids: ['old'],
+			chain_ids: ['old'],
+			head_item_id: 'old',
+		});
+	});
+
+	it('terminado: su último tramo acabó antes de la fecha y nadie lo renovó ni registró su baja', () => {
+		expect(productLineAt(items, 'old', '2026-12-11')?.ended).toBe(true);
+		expect(productLineAt(items, 'old', '2026-08-31')?.ended).toBe(false);
+		// Con baja registrada no está "terminado sin resolver".
+		expect(productLineAt([{ ...terminado, churn_date: '2026-08-31' }], 'old', '2026-12-11')?.ended).toBe(false);
+		// Renovado: el producto sigue en su renovación.
+		expect(productLineAt(items, 'base', '2027-06-01')?.ended).toBe(false);
+	});
+
+	it('vínculo de un solo lado (datos anteriores): arma la cadena con `renews_item_id` o con `renewed_by_item_id`', () => {
+		const soloAtras = [{ ...base, renewed_by_item_id: null }, renovacion];
+		const soloAdelante = [base, { ...renovacion, renews_item_id: null }];
+
+		for (const rows of [soloAtras, soloAdelante]) {
+			expect(productLineAt(rows, 'base', '2026-12-11')).toMatchObject({ chain_ids: ['base', 'ren'], head_item_id: 'ren' });
+			expect(productLineAt(rows, 'ren', '2027-01-01')).toMatchObject({ item: { id: 'ren' }, chain_ids: ['base', 'ren'] });
+		}
+		expect(productLineAt(items, 'no-existe', '2026-12-11')).toBeNull();
+	});
+
+	it('el grupo del producto dice en qué ítem se guarda un cambio programado (`pact_item_id`): el de la renovación', () => {
+		const groups = buildItemGroups(items, '2026-12-11');
+
+		// Dos madres vigentes o terminadas del mismo producto: la que sigue viva es la renovada.
+		expect(groups.map((group) => [group.root_item_id, group.pact_item_id])).toEqual([['base', 'ren']]);
+		// Sin renovación, el propio ítem.
+		expect(buildItemGroups([item({ id: 'solo' })], today)[0]).toMatchObject({ root_item_id: 'solo', pact_item_id: 'solo' });
 	});
 });

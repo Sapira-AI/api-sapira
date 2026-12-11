@@ -17,7 +17,7 @@ import {
 	type PlanOptions,
 	roundPactUnit,
 } from './contract-changes';
-import { buildItemGroups } from './contract-items';
+import { buildItemGroups, productLineAt } from './contract-items';
 import { priceSpecFromRow } from './price-rows';
 import { isStandardFixed } from './pricing-engine';
 import { frequencyOfMonths, type ScheduledChangeRow } from './scheduled-change-rows';
@@ -53,6 +53,38 @@ export function currentItemOf(items: ChangeItemRow[], itemId: string): ChangeIte
 /** Fecha del pacto que toca aplicar: `on_date` = su fecha; `every_n_months` = la próxima; `on_renewal` = null. */
 export const pactDate = (pact: ScheduledChangeRow): string | null =>
 	pact.trigger === 'on_date' ? pact.effective_date : pact.trigger === 'every_n_months' ? (pact.next_effective_date ?? pact.anchor_date) : null;
+
+export const DUPLICATE_PACT_CODE = 'duplicate_pact_same_group';
+export const ITEM_ENDED_CODE = 'item_ended';
+
+/**
+ * Reajuste repetido (11-12, Aragón CTR-2026-108 y S06664): otro cambio programado del contrato **ya aplicado** que es el mismo cambio
+ * (tipo, valor y fecha) y alcanzó al producto de `itemId`. Mismo producto = misma cadena de renovaciones (`productLineAt`): no importa en
+ * cuál de sus ítems quedó guardado cada uno; dos ítems madre del mismo producto son productos distintos y cada uno lleva el suyo. Un cambio
+ * de alcance contrato alcanza a los ítems que tocó al aplicarse (`applied_item_ids`; sin ese dato, a todos). Revertido o cancelado ya no
+ * cuenta. "Al renovar" no se compara: el reajuste de una renovación no es el de la siguiente.
+ */
+export function appliedTwinOf(
+	items: ChangeItemRow[],
+	pacts: ScheduledChangeRow[],
+	pact: { id?: string | null; kind: string; value: number; date: string | null },
+	itemId: string
+): ScheduledChangeRow | null {
+	if (!pact.date) return null;
+	const rootOf = (id: string) => productLineAt(items, id, pact.date!)?.chain_ids[0] ?? id;
+	const root = rootOf(itemId);
+
+	return (
+		pacts.find((row) => {
+			if (row.id === pact.id || row.status !== 'applied' || row.trigger === 'on_renewal' || row.kind !== pact.kind) return false;
+			if (Math.abs(toNumber(row.value) - toNumber(pact.value)) > 1e-9 || (row.effective_date ?? row.next_effective_date) !== pact.date)
+				return false;
+			const reached = row.applied_item_ids?.length ? row.applied_item_ids : row.contract_item_id ? [row.contract_item_id] : null;
+
+			return !reached || reached.some((id) => rootOf(id) === root);
+		}) ?? null
+	);
+}
 
 export type PactApplication =
 	| { request: ContractChangeRequestDto; options: PlanOptions; blockers: [] }
@@ -105,6 +137,37 @@ export function pactApplication(ctx: ChangeContext, pact: ScheduledChangeRow, dt
 		};
 	}
 	const date = pactDate(pact) ?? ctx.today;
+	const blockers: ChangeBlocker[] = [];
+	const nameOf = (item: ChangeItemRow) => `"${item.product_name ?? 'Producto'}"`;
+	// Ítems que terminaron sin renovarse ni registrar su baja (S07273, 11-12): ya no facturan, así que no reciben el cambio. En un cambio de
+	// alcance contrato quedan fuera y el resto se ajusta (antes el contrato entero fallaba con "no está vigente a la fecha efectiva"); el
+	// guardado sobre uno de ellos se bloquea con el motivo. Se mide a hoy: un ítem que termina antes de la fecha del cambio pero todavía
+	// corre espera a su renovación, como siempre.
+	const ended = targets.filter((item) => productLineAt(ctx.items, item.id, ctx.today)?.ended);
+
+	if (ended.length && (pact.contract_item_id || ended.length === targets.length))
+		blockers.push({
+			code: ITEM_ENDED_CODE,
+			message: `${[...new Set(ended.map(nameOf))].join(', ')} terminó el ${ended
+				.map((item) => item.end_date)
+				.sort()
+				.at(-1)} y no se renovó: no queda período por cambiar`,
+			next_step: 'Renueva el producto o registra su baja; después cancela este cambio programado o vuelve a aplicarlo',
+		});
+	else for (const item of ended) targets.splice(targets.indexOf(item), 1);
+	// Reajuste repetido: el mismo cambio (tipo, valor y fecha) ya aplicado al mismo producto no se vuelve a aplicar. En alcance contrato los
+	// productos que ya lo recibieron quedan fuera y el resto se ajusta; si no queda ninguno, se bloquea.
+	const twinOf = (item: ChangeItemRow) =>
+		appliedTwinOf(ctx.items, ctx.scheduled_changes ?? [], { id: pact.id, kind: pact.kind, value: pact.value, date: pactDate(pact) }, item.id);
+	const repeated = blockers.length ? [] : targets.filter((item) => twinOf(item));
+
+	if (repeated.length && repeated.length === targets.length)
+		blockers.push({
+			code: DUPLICATE_PACT_CODE,
+			message: `Este mismo cambio (${pact.kind === 'percent_uplift' ? `${pact.value} %` : pact.value}, desde el ${date}) ya se aplicó a ${[...new Set(repeated.map(nameOf))].join(', ')}: aplicarlo otra vez lo duplicaría`,
+			next_step: 'Cancela este cambio programado. Si el que ya se aplicó no corresponde, reviértelo primero',
+		});
+	else for (const item of repeated) targets.splice(targets.indexOf(item), 1);
 	// Lo ya facturado no se ajusta (Domi 13-11): si el período del mes pedido ya está emitido (facturación anticipada de varios meses), el
 	// cambio rige desde el día siguiente al último período emitido del ítem, sin cobrar diferencias de lo emitido.
 	const issuedUntil = (item: ChangeItemRow) => {
@@ -146,7 +209,6 @@ export function pactApplication(ctx: ChangeContext, pact: ScheduledChangeRow, dt
 	// "Desde el mes" (Domi 13-11): cada ítem toma el cambio desde su propio inicio de período; el pedido lleva la fecha más temprana.
 	const itemDates = Object.fromEntries(targets.map((item) => [item.id, effectiveFor(item)]));
 	let applied = override ?? pact.value;
-	const blockers: ChangeBlocker[] = [];
 	const items = targets.map((item) => {
 		const group = buildItemGroups(ctx.items, itemDates[item.id]).find((row) => row.item_ids.includes(item.id));
 		const quantity = group?.quantity ?? toNumber(item.quantity);

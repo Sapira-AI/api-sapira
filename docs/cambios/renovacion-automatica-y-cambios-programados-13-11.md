@@ -137,3 +137,6 @@ contra una base. (4) *Doc:* ayuda `contratos/renovar-y-programar-cambios.md` y l
 La marca de renovación automática no se lee en los ajustes y "Automática / Parcial / Manual" cuenta productos; la renovación absorbe los
 ajustes por su vínculo aunque tengan otra cuenta o nombre que su ítem (antes se perdía su valor). Detalle:
 [`renovacion-por-producto-30-11.md`](./renovacion-por-producto-30-11.md).
+
+> **11-12:** qué ítem representa a un producto en una fecha (primer período, producto renovado y vigente, "Aplica a", duplicados e ítems
+> terminados) quedó en una función única: [`producto-en-una-fecha-11-12.md`](./producto-en-una-fecha-11-12.md).

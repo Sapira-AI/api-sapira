@@ -7,7 +7,7 @@ import { DataSource } from 'typeorm';
 
 import { API_WRITER_SQL } from './api-writer';
 import { ContractChangesService } from './contract-changes.service';
-import { context, CONTRACT_ID, HOLDING, LICENCIA } from './contract-changes.test-fixtures';
+import { context, CONTRACT_ID, HOLDING, itemRow, LICENCIA } from './contract-changes.test-fixtures';
 import { ContractScheduledChangesService } from './contract-scheduled-changes.service';
 import { ContractsController } from './contracts.controller';
 import { ContractsService } from './contracts.service';
@@ -133,6 +133,76 @@ describe('ContractScheduledChangesService (pactos R1, §9.3.6)', () => {
 		expect(JSON.parse(String(eventParams[7]))).toMatchObject({ scheduled_change_id: PACT_ID, kind: 'percent_uplift' });
 		expect(view).toMatchObject({ id: PACT_ID, value: 5, status: 'scheduled', product_name: 'Licencia' });
 		expect(runner.commitTransaction).toHaveBeenCalled();
+	});
+
+	it('create sobre un producto ya renovado y todavía vigente ("Aplica a", 11-12): se guarda en el ítem de su renovación, sin 400', async () => {
+		const RENOVACION = '33333333-3333-4333-8333-333333333333';
+		const items = [
+			{
+				id: LICENCIA,
+				product_name: 'Licencia',
+				is_recurring: true,
+				churn_date: null,
+				renewed_by_item_id: RENOVACION,
+				categoria: 'NEW',
+				start_date: '2026-01-01',
+				end_date: '2026-12-31',
+				renews_item_id: null,
+				related_item_id: null,
+			},
+			{
+				id: RENOVACION,
+				product_name: 'Licencia',
+				is_recurring: true,
+				churn_date: null,
+				renewed_by_item_id: null,
+				categoria: 'RENEWAL',
+				start_date: '2027-01-01',
+				end_date: '2027-12-31',
+				renews_item_id: LICENCIA,
+				related_item_id: null,
+			},
+		];
+		const { service, runner } = build((sql) => (sql.includes('FROM contract_items WHERE contract_id = $1') ? items : undefined));
+
+		// La pantalla manda el ítem que factura hoy (el de 2026): antes respondía 400 "ya fue renovado: pacta sobre el ítem de la renovación".
+		await service.create(
+			CONTRACT_ID,
+			{ contract_item_id: LICENCIA, trigger: 'on_date', effective_date: '2026-12-01', kind: 'percent_uplift', value: 15 },
+			HOLDING,
+			'auth-1'
+		);
+		const [[, params]] = calls(runner.query, 'INSERT INTO contract_scheduled_changes');
+
+		expect(params[2]).toBe(RENOVACION);
+	});
+
+	it('vista previa antes de guardar sobre un producto ya renovado: simula sobre el ítem de la renovación y el que todavía factura', async () => {
+		const { service, changes } = build();
+
+		changes.loadContext.mockResolvedValue(
+			context({
+				items: [
+					itemRow({ renewed_by_item_id: 'ren-1' }),
+					itemRow({ id: 'ren-1', categoria: 'RENEWAL', start_date: '2027-01-01', end_date: '2027-12-31', renews_item_id: LICENCIA }),
+				],
+				invoices: [],
+				scheduled_changes: [],
+				today: '2026-11-28',
+			})
+		);
+		const preview = await service.createPreview(
+			CONTRACT_ID,
+			{ contract_item_id: LICENCIA, trigger: 'on_date', effective_date: '2026-12-01', kind: 'percent_uplift', value: 15 },
+			HOLDING,
+			new Date('2026-11-28T12:00:00Z')
+		);
+
+		expect(preview.blockers).toEqual([]);
+		expect(preview.items.added.map((row) => [row.related_item_id, row.start_date])).toEqual([
+			[LICENCIA, '2026-12-01'],
+			['ren-1', '2027-01-01'],
+		]);
 	});
 
 	it('create: 400 por campos del disparo; 409 en un contrato cancelado', async () => {
