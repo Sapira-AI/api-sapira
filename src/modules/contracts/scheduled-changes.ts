@@ -125,24 +125,16 @@ export function pactApplication(ctx: ChangeContext, pact: ScheduledChangeRow, dt
 		},
 	});
 
-	if (pact.trigger === 'on_renewal') {
-		return {
-			request: {
-				...base,
-				effective_date: dto.effective_date ?? ctx.today,
-				change: { type: 'renewal', items: targets.map((item) => ({ item_id: item.id })) },
-			},
-			options: options(override ?? pact.value),
-			blockers: [],
-		};
-	}
-	const date = pactDate(pact) ?? ctx.today;
+	const onRenewal = pact.trigger === 'on_renewal';
 	const blockers: ChangeBlocker[] = [];
 	const nameOf = (item: ChangeItemRow) => `"${item.product_name ?? 'Producto'}"`;
 	// Ítems que terminaron sin renovarse ni registrar su baja (S07273, 11-12): ya no facturan, así que no reciben el cambio. En un cambio de
 	// alcance contrato quedan fuera y el resto se ajusta (antes el contrato entero fallaba con "no está vigente a la fecha efectiva"); el
 	// guardado sobre uno de ellos se bloquea con el motivo. Se mide a hoy: un ítem que termina antes de la fecha del cambio pero todavía
 	// corre espera a su renovación, como siempre.
+	// Rige también "en la renovación" (soporte 11-12, S07273): aplicar el pacto renovaba hacia atrás los ítems terminados (desde el día
+	// siguiente a su fin, con la factura de puesta al día). Un producto terminado se renueva a propósito desde Renovar, y ahí la renovación
+	// toma sus pactos `on_renewal` en el mismo acto.
 	const ended = targets.filter((item) => productLineAt(ctx.items, item.id, ctx.today)?.ended);
 
 	if (ended.length && (pact.contract_item_id || ended.length === targets.length))
@@ -151,10 +143,24 @@ export function pactApplication(ctx: ChangeContext, pact: ScheduledChangeRow, dt
 			message: `${[...new Set(ended.map(nameOf))].join(', ')} terminó el ${ended
 				.map((item) => item.end_date)
 				.sort()
-				.at(-1)} y no se renovó: no queda período por cambiar`,
-			next_step: 'Renueva el producto o registra su baja; después cancela este cambio programado o vuelve a aplicarlo',
+				.at(-1)} y no se renovó: ${onRenewal ? 'aplicar este cambio lo renovaría hacia atrás' : 'no queda período por cambiar'}`,
+			next_step: onRenewal
+				? 'Renueva el producto desde Renovar (este cambio se aplica en ese mismo paso) o registra su baja'
+				: 'Renueva el producto o registra su baja; después cancela este cambio programado o vuelve a aplicarlo',
 		});
 	else for (const item of ended) targets.splice(targets.indexOf(item), 1);
+	if (onRenewal) {
+		return {
+			request: {
+				...base,
+				effective_date: dto.effective_date ?? ctx.today,
+				change: { type: 'renewal', items: targets.map((item) => ({ item_id: item.id })) },
+			},
+			options: options(override ?? pact.value),
+			blockers,
+		};
+	}
+	const date = pactDate(pact) ?? ctx.today;
 	// Reajuste repetido: el mismo cambio (tipo, valor y fecha) ya aplicado al mismo producto no se vuelve a aplicar. En alcance contrato los
 	// productos que ya lo recibieron quedan fuera y el resto se ajusta; si no queda ninguno, se bloquea.
 	const twinOf = (item: ChangeItemRow) =>

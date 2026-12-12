@@ -368,4 +368,47 @@ describe('ítems terminados sin renovar (S07273)', () => {
 		expect(application.blockers.map((blocker) => blocker.code)).toEqual(['item_ended']);
 		expect(application.blockers[0].message).toContain('terminó el 2026-08-31');
 	});
+
+	// Soporte 11-12 (S07273 en producción): "en la renovación" saltaba el control y renovaba hacia atrás los ítems terminados (desde el
+	// 01-09, con la factura de puesta al día), en la ficha y en el lote.
+	describe('"en la renovación"', () => {
+		const alRenovar = (overrides: Partial<ScheduledChangeRow> = {}) =>
+			pact({ trigger: 'on_renewal', effective_date: null, next_effective_date: null, ...overrides });
+		const terminado = () => itemRow({ id: 'old-1', quantity: 25, monthly_price: 2500, billing_period_price: 2500, end_date: '2026-08-31' });
+		const ctxOf = (row: ScheduledChangeRow, items: ReturnType<typeof itemRow>[]) =>
+			context({ items, invoices: [], scheduled_changes: [row], today: '2026-12-11' });
+
+		it('cambio de alcance contrato: la renovación lleva solo los ítems vigentes; el terminado queda fuera', () => {
+			const row = alRenovar();
+			const application = pactApplication(ctxOf(row, [terminado(), soporteRow()]), row, {});
+
+			expect(application.blockers).toEqual([]);
+			expect(application.request.change.type).toBe('renewal');
+			expect((application.request.change.items as Array<{ item_id: string }>).map((item) => item.item_id)).toEqual([SOPORTE]);
+		});
+
+		it('cambio de un solo producto ya terminado: se bloquea y manda a Renovar (no lo renueva hacia atrás)', () => {
+			const row = alRenovar({ contract_item_id: 'old-1' });
+			const application = pactApplication(ctxOf(row, [terminado(), soporteRow()]), row, {});
+
+			expect(application.blockers.map((blocker) => blocker.code)).toEqual(['item_ended']);
+			expect(application.blockers[0].message).toContain('terminó el 2026-08-31 y no se renovó: aplicar este cambio lo renovaría hacia atrás');
+			expect(application.blockers[0].next_step).toContain('desde Renovar');
+		});
+
+		it('cambio de alcance contrato con todos los ítems terminados: se bloquea', () => {
+			const row = alRenovar();
+			const application = pactApplication(ctxOf(row, [terminado()]), row, {});
+
+			expect(application.blockers.map((blocker) => blocker.code)).toEqual(['item_ended']);
+		});
+
+		it('sin ítems terminados no cambia nada: la renovación lleva todos los vigentes', () => {
+			const row = alRenovar();
+			const application = pactApplication(ctxOf(row, [itemRow(), soporteRow()]), row, {});
+
+			expect(application.blockers).toEqual([]);
+			expect((application.request.change.items as Array<{ item_id: string }>).map((item) => item.item_id)).toEqual([LICENCIA, SOPORTE]);
+		});
+	});
 });
