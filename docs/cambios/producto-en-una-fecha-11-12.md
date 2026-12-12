@@ -92,6 +92,27 @@ Caso: S07273 (lote del 01-12): dos PATHFINDER+ terminados el 31-08 sin renovaci�
 - Lote: los terminados quedan fuera, `items_ended` los cuenta y la fila lo avisa; si no queda ninguno, el contrato se omite
   con el motivo.
 
+**Corrección del mismo día (pruebas de soporte en producción, v0.0.179):** el control no regía para los cambios "en la
+renovación" (`on_renewal`). `pactApplication` salía por ese camino antes de llegar a él, y la simulación de la entrega solo
+había probado "desde un mes". En S07273 la vista previa del cambio de todo el contrato renovaba hacia atrás los dos ítems
+terminados (desde el 01-09-2026, factura de puesta al día de MXN 43.904,61 y +5.270,76 de MRR), y el lote avisaba "queda
+fuera" y en la misma fila los renovaba (mensual 2.226,40 → 7.497,16).
+
+- El control de terminados se evalúa antes del camino `on_renewal`: en un cambio de todo el contrato la renovación lleva
+  solo los ítems vigentes; si el cambio es de un solo producto terminado, o todos terminaron, bloqueo `item_ended` con
+  "aplicar este cambio lo renovaría hacia atrás" y el paso siguiente "Renueva el producto desde Renovar (este cambio se
+  aplica en ese mismo paso) o registra su baja" (decisión de Domi 11-12: con bloqueo).
+- La renovación a mano de un producto vencido no cambia: `planRenewal` sigue tomando sus pactos `on_renewal` en el mismo acto.
+- El lote no cambia de lógica: su fila toma la vista previa ya corregida (S07273: 2.226,40 → 2.560,36, sin el aviso de
+  renovación hacia atrás).
+- No pasan por `pactApplication` con este tipo de cambio: el job de las 05:30 (solo `on_date` y `every_n_months`) ni la
+  renovación automática.
+- Impacto (producción, solo lectura, 11-12): 3 cambios `on_renewal` pendientes; 2 de SimpliRoute sobre un producto
+  terminado (S08540, terminó el 30-11; S02762, terminó el 20-10; +15 %): "Aplicar" ahora muestra el bloqueo y se renuevan
+  desde Renovar. Contratos activos con ítems terminados sin renovar: 15, 15, 7 y 2 por holding (39).
+- Tests: `contract-product-line.spec.ts` (cuatro casos de "en la renovación") y `contract-bulk-changes.service.spec.ts`
+  (la fila del lote).
+
 ## Contrato de la API (solo agrega)
 
 | Dónde | Campo o código | Qué es |
@@ -106,7 +127,7 @@ Caso: S07273 (lote del 01-12): dos PATHFINDER+ terminados el 31-08 sin renovaci�
 
 El front viejo no usa estos endpoints. Ningún campo cambia de forma ni se quita.
 
-## Decisiones tomadas en el camino (Domi confirma)
+## Decisiones tomadas en el camino (confirmadas por Domi el 11-12)
 
 1. **Duplicado es idéntico**: mismo tipo, valor y fecha. Un 10 % y un 15 % el mismo día sobre el mismo producto no se
    bloquean.
