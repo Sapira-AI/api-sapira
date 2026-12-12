@@ -180,6 +180,27 @@ describe('ajuste de precio en lote: ítems que ya terminaron sin renovarse (S072
 
 		expect([row.contract_number, row.can_save, row.applies, row.items_ended]).toEqual(['CTR-2', true, 'on_renewal', 0]);
 	});
+
+	// Soporte 11-12 (S07273 en producción): con "en la renovación" la fila avisaba "queda fuera" y en la misma vista previa renovaba los
+	// terminados hacia atrás (mensual 2.226,40 → 7.497,16 y el aviso "venció… el devengo se corrige hacia atrás").
+	it('"en la renovación" de todo el contrato: el mensual nuevo cuenta solo lo vigente y no renueva los terminados hacia atrás', async () => {
+		const { service, contexts } = build();
+
+		contexts[ACTIVE] = context({ items: [terminado('old-25', 25), terminado('old-10', 10), vigente()], scheduled_changes: [] });
+		const request = { ids: [ACTIVE], change: { trigger: 'on_renewal' as const, kind: 'percent_uplift' as const, value: 5 } };
+		const [row] = (await service.previewScheduledChange(request, HOLDING, today)).data;
+
+		expect([row.can_save, row.applies, row.items, row.items_ended, row.mrr_before, row.mrr_after]).toEqual([
+			true,
+			'on_renewal',
+			1,
+			2,
+			1000,
+			1050,
+		]);
+		expect(row.blockers).toEqual([]);
+		expect(row.warnings).toEqual(['"Licencia" terminó el 2026-08-31 y no se renovó: queda fuera (renuévalo o registra su baja)']);
+	});
 });
 
 describe('ajuste de precio en lote: el mismo cambio ya aplicado no se guarda de nuevo (Aragón CTR-2026-108, S06664)', () => {
