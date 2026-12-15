@@ -2,6 +2,8 @@ import { ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import { IsIn, IsInt, IsNumber, IsOptional, IsString, IsUUID, Matches, Max, MaxLength, Min } from 'class-validator';
 
+import { ADJUSTMENT_FILTER_VALUES, type AdjustmentFilter } from '../contract-list-adjustments';
+
 /** UUID de una razón social, o `none` para los contratos sin razón social. */
 const UUID_OR_NONE = /^(none|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 /** Uno o varios UUID separados por coma (filtros de selección múltiple). */
@@ -238,6 +240,25 @@ export class QueryContractsDto {
 	@Matches(UUID_LIST, { message: 'sellerId debe ser uno o varios UUID separados por coma' })
 	@IsOptional()
 	sellerId?: string;
+
+	@ApiPropertyOptional({
+		enum: ADJUSTMENT_FILTER_VALUES,
+		description:
+			'Reajuste (cambios programados por % o por índice): `applied` = tiene alguno aplicado, `scheduled` = tiene alguno programado, `none` = no tiene ninguno. Con `adjustmentFrom` / `adjustmentTo`, dentro de ese período',
+	})
+	@IsIn(ADJUSTMENT_FILTER_VALUES)
+	@IsOptional()
+	adjustment?: AdjustmentFilter;
+
+	@ApiPropertyOptional({ description: 'Período del reajuste desde, YYYY-MM-DD (solo se lee junto con `adjustment`)' })
+	@Matches(DATE, { message: 'adjustmentFrom debe ser YYYY-MM-DD' })
+	@IsOptional()
+	adjustmentFrom?: string;
+
+	@ApiPropertyOptional({ description: 'Período del reajuste hasta, YYYY-MM-DD (solo se lee junto con `adjustment`)' })
+	@Matches(DATE, { message: 'adjustmentTo debe ser YYYY-MM-DD' })
+	@IsOptional()
+	adjustmentTo?: string;
 
 	@ApiPropertyOptional({ enum: CONTRACT_SORT_FIELDS, default: 'start_date' })
 	@IsIn(CONTRACT_SORT_FIELDS)
