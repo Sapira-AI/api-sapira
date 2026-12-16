@@ -358,6 +358,100 @@ describe('ContractsService', () => {
 		expect(params).toEqual(['h-1', '2026-09-25', ['Fijo', 'Variable']]);
 	});
 
+	describe('filtro y columna "Reajuste" (usuarias 30-11, Domi 15-12)', () => {
+		const totalsCall = (query: jest.Mock) => query.mock.calls.find(([sql]) => (sql as string).includes('AS contracts_count'))!;
+
+		it('sin el filtro, el WHERE de la lista queda igual: ni condición ni parámetros nuevos', async () => {
+			const { service, query } = build(() => []);
+
+			await service.list('h-1', { status: 'active' }, asOf);
+			const [listSql, listParams] = listCall(query);
+			const [countSql] = countCall(query);
+			const where = (sql: string) => sql.slice(sql.lastIndexOf('WHERE c.holding_id = $1'));
+
+			expect(listParams).toEqual(['h-1', '2026-09-25']);
+			expect(where(listSql as string)).not.toContain('contract_scheduled_changes');
+			expect(countSql).not.toContain('contract_scheduled_changes');
+			expect(totalsCall(query)[0]).not.toContain('contract_scheduled_changes');
+		});
+
+		it('aplicado en un período: la condición y sus fechas van a la lista, al conteo por estado y a los totales', async () => {
+			const { service, query } = build(() => []);
+
+			await service.list('h-1', { adjustment: 'applied', adjustmentFrom: '2026-11-01', adjustmentTo: '2027-02-28' }, asOf);
+			const [listSql, listParams] = listCall(query);
+			const [countSql, countParams] = countCall(query);
+			const [totalsSql, totalsParams] = totalsCall(query);
+			const condition = `EXISTS (SELECT 1 FROM contract_scheduled_changes aj`;
+
+			expect(listParams).toEqual(['h-1', '2026-09-25', '2026-11-01', '2027-02-28']);
+			expect(countParams).toBe(listParams);
+			expect(totalsParams).toBe(listParams);
+			for (const sql of [listSql, countSql, totalsSql] as string[]) {
+				expect(sql).toContain(condition);
+				expect(sql).not.toContain(`NOT ${condition}`);
+				expect(sql).toContain(`aj.effective_date >= $3::date AND aj.effective_date <= $4::date`);
+			}
+		});
+
+		it('sin reajuste: NOT EXISTS; el período abierto usa solo el extremo que llega', async () => {
+			const { service, query } = build(() => []);
+
+			await service.list('h-1', { adjustment: 'none', adjustmentFrom: '2027-12-01' }, asOf);
+			const [sql, params] = countCall(query);
+
+			expect(params).toEqual(['h-1', '2026-09-25', '2027-12-01']);
+			expect(sql).toContain(`NOT EXISTS (SELECT 1 FROM contract_scheduled_changes aj`);
+			expect(sql).not.toContain('<= $4');
+		});
+
+		it('el período sin estado se ignora, y un estado fuera de la lista blanca también', async () => {
+			const { service, query } = build(() => []);
+
+			await service.list('h-1', { adjustmentFrom: '2026-11-01', adjustmentTo: '2027-02-28' }, asOf);
+			expect(countCall(query)[1]).toEqual(['h-1', '2026-09-25']);
+			expect(countCall(query)[0]).not.toContain('contract_scheduled_changes');
+
+			query.mockClear();
+			await service.list('h-1', { adjustment: "x') OR 1=1 --" as never }, asOf);
+			expect(countCall(query)[1]).toEqual(['h-1', '2026-09-25']);
+			expect(countCall(query)[0]).not.toContain('contract_scheduled_changes');
+			expect(countCall(query)[0]).not.toContain('OR 1=1');
+		});
+
+		it('cada fila trae su reajuste (solo la consulta de filas lo busca) y null si no tiene', async () => {
+			const { service, query } = build((sql) =>
+				sql.includes('LIMIT ')
+					? [
+							{
+								id: 'c-1',
+								contract_number: 'S06975',
+								adjustment_status: 'applied',
+								adjustment_kind: 'percent_uplift',
+								adjustment_trigger: 'on_date',
+								adjustment_value: '15.000000',
+								adjustment_date: '2027-01-13',
+								adjustments_count: '2',
+							},
+							{ id: 'c-2', contract_number: 'CTR-2026-433', adjustment_status: null },
+						]
+					: [{}]
+			);
+
+			const result = await service.list('h-1', {}, asOf);
+			const [listSql] = listCall(query);
+
+			expect(listSql).toContain(') adj ON true');
+			expect(listSql).toContain('adj.adjustment_date::text AS adjustment_date');
+			expect(countCall(query)[0]).not.toContain(') adj ON true');
+			expect(totalsCall(query)[0]).not.toContain(') adj ON true');
+			expect(result.data.map((row) => row.adjustment)).toEqual([
+				{ status: 'applied', kind: 'percent_uplift', trigger: 'on_date', index_code: null, value: 15, date: '2027-01-13', count: 2 },
+				null,
+			]);
+		});
+	});
+
 	describe('filterOptions', () => {
 		it('devuelve tipos, países, vendedores y lo existente, acotado al holding', async () => {
 			const { service, query } = build((sql) => {
@@ -1456,6 +1550,14 @@ describe('QueryContractsDto', () => {
 			})
 		).resolves.toEqual(
 			expect.arrayContaining(['status', 'type', 'minValue', 'startFrom', 'multicompany', 'clientCountry', 'hasErpInvoice', 'sellerId'])
+		);
+	});
+
+	it('filtro "Reajuste": acepta aplicado, programado y sin reajuste con su período; rechaza lo demás', async () => {
+		for (const adjustment of ['applied', 'scheduled', 'none'])
+			await expect(errorsOf({ adjustment, adjustmentFrom: '2026-12-01', adjustmentTo: '2027-12-31' })).resolves.toEqual([]);
+		await expect(errorsOf({ adjustment: 'cancelled', adjustmentFrom: 'dic-2026', adjustmentTo: '2027-12' })).resolves.toEqual(
+			expect.arrayContaining(['adjustment', 'adjustmentFrom', 'adjustmentTo'])
 		);
 	});
 });

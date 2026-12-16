@@ -29,6 +29,13 @@ import {
 	productAdjustmentSql,
 	toAdjustmentKind,
 } from './contract-items';
+import {
+	ADJUSTMENT_FILTER_VALUES,
+	adjustmentCondition,
+	type AdjustmentFilter,
+	adjustmentLateral,
+	adjustmentOfRow,
+} from './contract-list-adjustments';
 import { loadItemPauses, loadOpenRenewalProposals, loadRenewalReminder } from './contract-renewals';
 import { CONTRACT_DERIVED_STATUSES, type ContractDerivedStatus, derivedStatusLateral } from './contract-status';
 import { isUnifiedType, UNIFIED_READ_SQL, type UnifiedReadFields, unifiedReadFields } from './invoice-consolidation-read';
@@ -230,6 +237,11 @@ export interface ContractListFilters {
 	autoInvoice?: BoolParam;
 	hasErpInvoice?: BoolParam;
 	sellerId?: string;
+	/** Reajuste (cambios programados por % o por índice): aplicado, programado o sin reajuste. Ver `contract-list-adjustments.ts`. */
+	adjustment?: AdjustmentFilter;
+	/** Período del reajuste (`YYYY-MM-DD`); solo se lee junto con `adjustment`. */
+	adjustmentFrom?: string;
+	adjustmentTo?: string;
 	sortBy?: ContractSortField;
 	sortOrder?: 'asc' | 'desc';
 }
@@ -429,6 +441,16 @@ export class ContractsService {
 				`${isTrue(filters.hasErpInvoice!) ? '' : 'NOT '}EXISTS (SELECT 1 FROM invoices ei WHERE ei.contract_id = c.id AND ei.holding_id = $1 AND ei.odoo_invoice_id IS NOT NULL)`
 			);
 		if (filters.sellerId) where.push(`qt.seller_id = ANY($${params.push(list(filters.sellerId))}::uuid[])`);
+		// Reajuste (usuarias 30-11, Domi 15-12): aplicado, programado o sin reajuste, en un período opcional. El período solo se lee con el estado.
+		const adjustment = (ADJUSTMENT_FILTER_VALUES as readonly string[]).includes(filters.adjustment ?? '') ? filters.adjustment : undefined;
+		const adjustmentPeriod = adjustment
+			? {
+					from: filters.adjustmentFrom ? params.push(filters.adjustmentFrom) : undefined,
+					to: filters.adjustmentTo ? params.push(filters.adjustmentTo) : undefined,
+				}
+			: {};
+
+		if (adjustment) where.push(adjustmentCondition(adjustment, adjustmentPeriod));
 
 		const from = `FROM contracts c
 			LEFT JOIN clients cl ON cl.id = c.client_id
@@ -489,7 +511,9 @@ export class ContractsService {
 					c.total_value, c.total_value_system_currency, COALESCE(items.items_count, 0) AS items_count,
 					COALESCE(pr.products, '{}') AS products, c.auto_send_to_odoo, c.auto_invoice,
 					c.requires_multicompany_billing, c.requires_multicurrency_billing, c.requires_references_for_billing,
-					qt.seller_id, sl.name AS seller_name, qt.id AS quote_id, qt.quote_number
+					qt.seller_id, sl.name AS seller_name, qt.id AS quote_id, qt.quote_number,
+					adj.status AS adjustment_status, adj.kind AS adjustment_kind, adj.trigger AS adjustment_trigger, adj.index_code AS adjustment_index_code,
+					adj.value AS adjustment_value, adj.adjustment_date::text AS adjustment_date, adj.adjustments_count
 				${from}
 				LEFT JOIN LATERAL (
 					SELECT array_agg(p.product_name ORDER BY p.product_name) AS products
@@ -500,6 +524,7 @@ export class ContractsService {
 					) p
 				) pr ON true
 				${LIST_MRR_LATERAL}
+				${adjustmentLateral(adjustment, adjustmentPeriod)}
 				${base} ${statusFilter}
 				ORDER BY ${orderColumn} ${direction} NULLS LAST, c.id
 				LIMIT ${Number(limit)} OFFSET ${Number(offset)}`,
@@ -575,6 +600,8 @@ export class ContractsService {
 				client_market: toText(row.client_market),
 				client_industry: toText(row.client_industry),
 				quote: row.quote_id ? { id: row.quote_id as string, number: toText(row.quote_number) } : null,
+				/** Reajuste más reciente (el que calza con el filtro "Reajuste", si hay); null si el contrato no tiene. */
+				adjustment: adjustmentOfRow(row),
 			})),
 			items: total,
 			pages: Math.max(1, Math.ceil(total / limit)),
