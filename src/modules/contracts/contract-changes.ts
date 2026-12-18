@@ -4152,6 +4152,20 @@ export function adjustmentsInsideRenewal(items: ChangeItemRow[], requestedIds: s
 	return new Set(requestedIds.filter((id) => inside(id, [id])));
 }
 
+/**
+ * Producto ya renovado del que cuelga este ajuste, cuando el ajuste termina el mismo día que él. Su renovación ya lo trae: un cambio de
+ * precio o cantidad que llega con el producto renovado se aplica también en la renovación (`planItemChange`, aviso `renewed_item_change`),
+ * pero el ajuste del período que termina queda sin marca de renovado. Renovarlo aparte cobraría el aumento dos veces desde que parte la
+ * renovación (soporte 18-12, SimpliRoute S07024: la factura del 25-01-2027 pasaba de 17.561,84 a 19.852,52). Un ajuste que termina
+ * después que su producto no entra: ese tramo no lo cubre la renovación y se sigue renovando como siempre.
+ */
+export function renewedProductOf(items: ChangeItemRow[], adjustment: ChangeItemRow): ChangeItemRow | null {
+	if (!DELTA_CATEGORIES.has(adjustment.categoria ?? '') || !adjustment.related_item_id) return null;
+	const parent = items.find((row) => row.id === adjustment.related_item_id);
+
+	return parent?.renewed_by_item_id && parent.end_date && adjustment.end_date === parent.end_date ? parent : null;
+}
+
 export function planRenewal(ctx: ChangeContext, req: ContractChangeRequestDto, options: PlanOptions = {}): ChangePlan {
 	const p = new Planner(ctx, req, 'renewal', options);
 	const refs = (req.change.items ?? []) as Array<Record<string, unknown>>;
@@ -4209,6 +4223,18 @@ export function planRenewal(ctx: ChangeContext, req: ContractChangeRequestDto, o
 			p.warn(
 				'adjustment_inside_renewal',
 				`El ajuste de "${item.product_name}" ya está incluido en la renovación del producto: no se renueva aparte`
+			);
+			continue;
+		}
+		const renewedProduct = renewedProductOf(ctx.items, item);
+
+		if (renewedProduct) {
+			const successor = ctx.items.find((row) => row.id === renewedProduct.renewed_by_item_id);
+
+			p.block(
+				'adjustment_product_already_renewed',
+				`"${item.product_name}" ya se renovó${successor?.start_date ? ` desde el ${successor.start_date}` : ''}: su ajuste termina con él y no se renueva aparte`,
+				'Si el ajuste debe seguir, cámbialo en la renovación del producto'
 			);
 			continue;
 		}
