@@ -162,6 +162,14 @@ export class BillingFiltersDto {
 	@IsOptional()
 	export_only?: boolean;
 
+	@ApiPropertyOptional({
+		description: 'Emisión automática de la factura (`invoices.auto_invoice`): true = solo con ella, false = solo sin ella (NULL cuenta como no)',
+	})
+	@Transform(bool)
+	@IsBoolean({ message: 'auto_invoice debe ser true o false' })
+	@IsOptional()
+	auto_invoice?: boolean;
+
 	@ApiPropertyOptional({ description: 'Incluir Canceladas cuando no se filtra por estado' })
 	@Transform(bool)
 	@IsBoolean({ message: 'include_cancelled debe ser true o false' })

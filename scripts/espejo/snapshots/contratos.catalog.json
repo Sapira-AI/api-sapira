@@ -996,6 +996,13 @@
     ],
     "unique": false,
     "where": null
+   },
+   {
+    "name": "idx_contract_lifecycle_events_origin_quote",
+    "cols": null,
+    "unique": false,
+    "where": "((metadata -> 'origin'::text) ->> 'quote_id'::text) IS NOT NULL",
+    "expr": "CREATE INDEX idx_contract_lifecycle_events_origin_quote ON public.contract_lifecycle_events USING btree ((((metadata -> 'origin'::text) ->> 'quote_id'::text))) WHERE (((metadata -> 'origin'::text) ->> 'quote_id'::text) IS NOT NULL)"
    }
   ],
   "triggers": [

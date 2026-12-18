@@ -366,7 +366,7 @@
  "quote_items": {
   "name": "public.quote_items",
   "rls_enabled": true,
-  "rows": 518,
+  "rows": 584,
   "columns": [
    {
     "name": "id",

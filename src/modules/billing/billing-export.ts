@@ -169,6 +169,8 @@ export const INVOICE_HEADER = [
 	'Anulada',
 	'Tipo de NC',
 	'Factura acreditada',
+	// Al final para no correr las columnas de quien lee el libro por posición (F17, 18-12).
+	'Emisión automática',
 ];
 
 export interface ExportInvoice {
@@ -204,6 +206,8 @@ export interface ExportInvoice {
 	voided: boolean;
 	credit_type: string | null;
 	related_invoice_id: string | null;
+	/** Emisión automática de la factura (`invoices.auto_invoice`); opcional para no romper llamadas previas (sin dato = No). */
+	auto_invoice?: boolean | null;
 }
 
 export function invoiceCells(row: ExportInvoice, relatedNumber?: string | null): Cell[] {
@@ -238,6 +242,7 @@ export function invoiceCells(row: ExportInvoice, relatedNumber?: string | null):
 		row.voided,
 		row.credit_type === 'cancellation' ? 'Anulación' : row.credit_type === 'discount' ? 'Descuento' : null,
 		relatedNumber ?? null,
+		row.auto_invoice === true,
 	];
 }
 
