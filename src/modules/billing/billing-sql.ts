@@ -182,6 +182,8 @@ export function invoicesCte(
 	if (filters.contract_id) base.push(`i.contract_id = ${params.add(filters.contract_id)}::uuid`);
 	// Facturas de exportación (vista sugerida "Exportación" del front): `invoices.export_type` = 1 (CHECK 0/1).
 	if (filters.export_only) base.push(`i.export_type = 1`);
+	// Emisión automática (F17, 18-12): el valor vive en la factura, no en el contrato (difieren cuando se cambió una factura a mano).
+	if (filters.auto_invoice !== undefined) base.push(filters.auto_invoice ? `i.auto_invoice IS TRUE` : `i.auto_invoice IS NOT TRUE`);
 	const currencies = splitList(filters.invoice_currency).map((code) => code.toUpperCase());
 
 	if (currencies.length) base.push(`UPPER(COALESCE(i.invoice_currency, i.contract_currency)) = ANY(${params.add(currencies)}::text[])`);

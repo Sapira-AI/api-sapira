@@ -123,6 +123,38 @@ describe('SQL de Facturación: todo parámetro agregado está referenciado', () 
 		expect(query.mock.calls.some(([sql]) => String(sql).includes('i.export_type = 1'))).toBe(false);
 	});
 
+	it('auto_invoice (F17, Carelis 16-12): true = solo con emisión automática, false = solo sin ella (NULL cuenta como no); sin el filtro no se acota', async () => {
+		const { query, read } = build(() => []);
+		const has = (fragment: string) => query.mock.calls.some(([sql]) => String(sql).includes(fragment));
+
+		await read.invoices(HOLDING, { auto_invoice: true }, NOW);
+		expect(has('i.auto_invoice IS TRUE')).toBe(true);
+		expect(has('i.auto_invoice IS NOT TRUE')).toBe(false);
+		query.mockClear();
+		await read.invoices(HOLDING, { auto_invoice: false }, NOW);
+		expect(has('i.auto_invoice IS NOT TRUE')).toBe(true);
+		expect(has('i.auto_invoice IS TRUE')).toBe(false);
+		query.mockClear();
+		await read.invoices(HOLDING, {}, NOW);
+		expect(has('i.auto_invoice IS TRUE') || has('i.auto_invoice IS NOT TRUE')).toBe(false);
+	});
+
+	it('auto_invoice vale igual para los totales, la cola por emitir, el calendario y el Excel completo', async () => {
+		const { query, read } = build(() => []);
+		const filtered = () => query.mock.calls.some(([sql]) => String(sql).includes('i.auto_invoice IS TRUE'));
+
+		for (const run of [
+			() => read.summary(HOLDING, { auto_invoice: true }, NOW),
+			() => read.toIssue(HOLDING, { auto_invoice: true }, NOW),
+			() => read.calendar(HOLDING, { auto_invoice: true, granularity: 'month', start: '2026-12-01', end: '2026-12-31' }, NOW),
+			() => read.exportBatches(HOLDING, { auto_invoice: true }, async () => undefined, NOW),
+		]) {
+			query.mockClear();
+			await run();
+			expect(filtered()).toBe(true);
+		}
+	});
+
 	it('la página decora las Por Emitir con bloqueos del 360, documentos vinculados y unificadas (lotes sin parámetros sueltos)', async () => {
 		const { query, read } = build((sql) => {
 			if (sql.includes('SELECT d.* FROM d') && sql.includes('LIMIT')) return [{ ...invoiceRow, invoice_type: 'Unificada' }];

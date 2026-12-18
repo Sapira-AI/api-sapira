@@ -331,7 +331,7 @@
  "invoice_adjustments": {
   "name": "public.invoice_adjustments",
   "rls_enabled": true,
-  "rows": 15,
+  "rows": 18,
   "columns": [
    {
     "name": "id",
@@ -831,7 +831,7 @@
  "invoice_items": {
   "name": "public.invoice_items",
   "rls_enabled": true,
-  "rows": 12898,
+  "rows": 18270,
   "columns": [
    {
     "name": "id",
@@ -2048,7 +2048,7 @@
  "invoices": {
   "name": "public.invoices",
   "rls_enabled": true,
-  "rows": 10629,
+  "rows": 15043,
   "columns": [
    {
     "name": "id",
@@ -3093,7 +3093,7 @@
  "overdue_check_log": {
   "name": "public.overdue_check_log",
   "rls_enabled": true,
-  "rows": 107,
+  "rows": 168,
   "columns": [
    {
     "name": "id",

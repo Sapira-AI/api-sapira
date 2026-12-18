@@ -44,7 +44,9 @@ related_invoice_number, consolidated_into_invoice_id, is_active, is_legacy, auto
 
 Filtros comunes (query, listas separadas por coma): `from`, `to` (`YYYY-MM`), `date_field=issue|due`, `status`, `document_kind`, `erp_state`,
 `electronic_state`, `payment_state`, `company_id`, `client_id`, `client_entity_id`, `contract_id`, `invoice_currency`, `blocked`,
-`deviation_unexplained`, `include_cancelled`, `include_inactive`, `q`. Sin `status`, la lista excluye Canceladas.
+`deviation_unexplained`, `auto_invoice`, `include_cancelled`, `include_inactive`, `q`. Sin `status`, la lista excluye Canceladas.
+`auto_invoice=true|false` (18-12) filtra por la emisión automática **de la factura** (`invoices.auto_invoice`, NULL = no), que puede diferir de la
+del contrato; como va en el filtro común, vale para la lista, el resumen, la cola, el calendario y el export.
 
 | Ruta | Respuesta |
 |---|---|
@@ -196,6 +198,7 @@ Migración **aplicada en QA y producción el 02-10** (v0.0.75/76): `179075000000
   de Insights indica el formato).
 - **Cola**: chips de grupo y de motivo → `group` / `blocker_code` (URL `grupo`, `motivo`); clic en el bloqueo de una fila filtra por su motivo.
   Facturas: "Incluir Canceladas" → `include_cancelled=true` (URL `canceladas=1`; solo sin estados elegidos, no aplica a cola ni NC).
+  Facturas: "Emisión automática" Todas · Sí · No → `auto_invoice=true|false` (URL `emision=si|no`, como en Contratos; solo en Facturas).
 - **Calendario (F5)**: `?vista=calendario` en Por emitir; misma query de la cola (`limit` 200, aviso si la cola es mayor), grilla lunes-domingo
   del mes «Hasta», clic en un día lista sus facturas; sin API nueva (`_lib/calendario.ts`, test de agrupación por día).
 - **"Ver en Facturación" del drawer**: `FacturaVistaRapidaDrawer` no tiene prop para ocultarlo; el cambio en Contratos queda propuesto en el

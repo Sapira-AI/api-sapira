@@ -979,7 +979,7 @@
  "app_notifications": {
   "name": "public.app_notifications",
   "rls_enabled": true,
-  "rows": 182,
+  "rows": 702,
   "columns": [
    {
     "name": "id",
@@ -1221,7 +1221,7 @@
  "app_notification_recipients": {
   "name": "public.app_notification_recipients",
   "rls_enabled": true,
-  "rows": 1095,
+  "rows": 5225,
   "columns": [
    {
     "name": "id",

@@ -3,6 +3,20 @@ import JSZip from 'jszip';
 import { buildWorkbook, cellXml, columnName, INVOICE_HEADER, invoiceCells, sheetXml } from './billing-export';
 
 describe('XLSX de Facturación', () => {
+	it('"Emisión automática" va al final de la hoja Facturas (no corre las columnas existentes) y se escribe Sí / No (F17)', () => {
+		const base = { id: '1', paid_amount: 0, days_overdue: 0, voided: false } as Parameters<typeof invoiceCells>[0];
+		const last = (cells: unknown[]) => cells[cells.length - 1];
+
+		expect(INVOICE_HEADER[INVOICE_HEADER.length - 1]).toBe('Emisión automática');
+		expect(INVOICE_HEADER.indexOf('Factura acreditada')).toBe(INVOICE_HEADER.length - 2);
+		expect(invoiceCells({ ...base, auto_invoice: true })).toHaveLength(INVOICE_HEADER.length);
+		expect(last(invoiceCells({ ...base, auto_invoice: true }))).toBe(true);
+		expect(last(invoiceCells({ ...base, auto_invoice: false }))).toBe(false);
+		// Sin dato (llamadas previas) = No.
+		expect(last(invoiceCells(base))).toBe(false);
+		expect(cellXml(last(invoiceCells({ ...base, auto_invoice: true })) as boolean, 'AE2')).toContain('<t>Sí</t>');
+	});
+
 	it('columnas A..Z, AA, AZ, BA', () => {
 		expect([0, 25, 26, 51, 52].map(columnName)).toEqual(['A', 'Z', 'AA', 'AZ', 'BA']);
 	});
