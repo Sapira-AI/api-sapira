@@ -112,3 +112,44 @@ de año ya corren con este código.
 - **Registros reales**: no se migra nada. La marca guardada en los ajustes se deja como está (9 con la marca encendida en SimpliRoute);
   simplemente no se lee.
 - **Qué lo verifica**: los tests de arriba y la simulación de solo lectura sobre los 69 productos.
+
+## 16-12 · El producto y su ajuste en el mismo pedido (soporte, Ofiplan S07229)
+
+Renovar a mano un producto junto con su ajuste vigente cobraba el aumento dos veces: el producto se renovaba al valor que ya lo incluye y
+el ajuste, además, por separado (factura del 25-01-2027 en 9.522,33 MXN en vez de 8.535,10). La renovación automática y los cambios
+programados no lo hacían, porque dejan fuera los ajustes.
+
+- **API (`planRenewal`)**: `adjustmentsInsideRenewal` reconoce los ajustes cuyo producto va en el mismo pedido y los absorbe. No se renuevan
+  aparte, en cualquier orden, y la vista previa lo avisa con `adjustment_inside_renewal`. Un ajuste se sigue renovando solo si su producto
+  no va en el pedido o si termina antes que él (con el producto ya renovado, ver 18-12).
+- **Front (`_lib/cambios.ts`)**: `renewableItems` no lista ni preselecciona un aumento que su producto incluye; la fila del producto dice
+  "Incluye su ajuste…" (`includedAdjustments`).
+- **"Precio nuevo" (`priceAtRenewal`)**: la fila parte del ítem más los ajustes que su renovación incluye, aunque aún no empiecen, con la
+  misma regla de `planRenewal` (`currentListPrice`). Antes salía del producto a hoy y confirmar sin cambiar nada registraba una rebaja.
+  Si cambia la regla en la API, cambia también ahí.
+- **Verificación**: simulación en solo lectura sobre los 272 contratos expuestos. Producto + ajuste da lo mismo que solo el producto en
+  todos, y "Precio nuevo" sin cambios no crea ningún ajuste (antes lo creaba en 218).
+
+## 18-12 · El producto ya se renovó y la renovación ya trae el ajuste (soporte, SimpliRoute S07024)
+
+Segundo camino del mismo cobro doble, que el arreglo del 16-12 no cubría. Cuando un cambio de precio o cantidad llega con el producto ya
+renovado y todavía vigente, `planItemChange` lo aplica en lo que queda del período y también en la renovación (aviso `renewed_item_change`).
+El ajuste del período que termina queda sin `renewed_by_item_id`, así que Renovar lo ofrecía solo y lo dejaba marcado: al confirmarlo nacía
+otro ajuste desde el inicio de la renovación, que ya lo trae. En S07024 la factura del 25-01-2027 pasaba de 17.561,84 a 19.852,52.
+
+- **Regla**: un ajuste cuyo producto ya se renovó y que termina el mismo día que él no se renueva aparte. Uno que termina después que su
+  producto ya renovado se sigue renovando solo: ese tramo no lo cubre la renovación.
+- **API (`planRenewal`)**: `renewedProductOf` lo reconoce y el pedido se bloquea con `adjustment_product_already_renewed` ("… ya se renovó
+  desde el …: su ajuste termina con él y no se renueva aparte"; siguiente paso: cambiarlo en la renovación del producto).
+- **Front (`_lib/cambios.ts`)**: `carriedByRenewal` lo saca de `renewableItems`, así que no se lista ni se preselecciona.
+- **Fila de Renovar (`renewalValue`)**: muestra cantidad × precio y mensual con los ajustes incluidos (14 × 1.012, no 14 × 880), los mismos
+  de que parte "Precio nuevo" y con que la API crea la renovación.
+- **Quién más lo usa**: la renovación automática y la masiva dejan fuera los ajustes (`productAdjustmentSql`) y un cambio programado "en la
+  renovación" apunta al producto, no al ajuste: ninguno llega al bloqueo. `renewableItems` alimenta el formulario Renovar y su preselección
+  (`suggestedRenewalIds`, `valuesForIntent`).
+- **Registros reales** (producción, solo lectura, 18-12): 26 ajustes vivos con el producto ya renovado. 23 terminan con su producto (21
+  aumentos que la pantalla ofrecía y 2 rebajas que nunca ofreció) y en los 23 la renovación ya trae el valor: 22 con un ajuste igual en la
+  renovación y S07273 dentro del precio. 3 terminan después (CAR-01, SOD-01, CTR-2025-007) y se siguen ofreciendo. Ningún caso guardado:
+  no se migra nada.
+- **Qué lo verifica**: `contract-changes.spec.ts` (S07024 con sus cifras: bloqueo, la renovación con su ajuste se renueva como un solo
+  producto, el que termina después se renueva solo), `cambios.test.ts` y `ModificarContratoDrawer.test.tsx`.
