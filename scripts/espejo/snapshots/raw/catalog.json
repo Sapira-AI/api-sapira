@@ -15214,6 +15214,12 @@
 					"def": "CREATE INDEX idx_contract_lifecycle_events_holding_id ON public.contract_lifecycle_events USING btree (holding_id)",
 					"unique": false,
 					"primary": false
+				},
+				{
+					"name": "idx_contract_lifecycle_events_origin_quote",
+					"def": "CREATE INDEX idx_contract_lifecycle_events_origin_quote ON public.contract_lifecycle_events USING btree ((((metadata -> 'origin'::text) ->> 'quote_id'::text))) WHERE (((metadata -> 'origin'::text) ->> 'quote_id'::text) IS NOT NULL)",
+					"unique": false,
+					"primary": false
 				}
 			],
 			"triggers": [

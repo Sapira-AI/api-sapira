@@ -2197,6 +2197,11 @@
     "unique": false,
     "where": null
    },
+   "idx_contract_lifecycle_events_origin_quote": {
+    "columns": [],
+    "unique": false,
+    "where": null
+   },
    "idx_contract_lifecycle_events_contract_effective": {
     "columns": [],
     "unique": false,

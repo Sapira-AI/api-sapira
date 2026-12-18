@@ -2,7 +2,7 @@
  "contracts": {
   "name": "public.contracts",
   "rls_enabled": true,
-  "rows": 906,
+  "rows": 916,
   "columns": [
    {
     "name": "id",
@@ -1030,7 +1030,7 @@
  "contract_items": {
   "name": "public.contract_items",
   "rls_enabled": true,
-  "rows": 1546,
+  "rows": 2297,
   "columns": [
    {
     "name": "id",
@@ -2065,7 +2065,7 @@
  "contract_lifecycle_events": {
   "name": "public.contract_lifecycle_events",
   "rls_enabled": true,
-  "rows": 2810,
+  "rows": 5252,
   "columns": [
    {
     "name": "id",
@@ -2529,7 +2529,7 @@
  "contract_item_change_log": {
   "name": "public.contract_item_change_log",
   "rls_enabled": true,
-  "rows": 1531,
+  "rows": 2208,
   "columns": [
    {
     "name": "id",
@@ -3874,7 +3874,7 @@
  "contract_invoices": {
   "name": "public.contract_invoices",
   "rls_enabled": true,
-  "rows": 5339,
+  "rows": 5357,
   "columns": [
    {
     "name": "id",
@@ -4987,7 +4987,7 @@
  "consumption_entries": {
   "name": "public.consumption_entries",
   "rls_enabled": true,
-  "rows": 443,
+  "rows": 524,
   "columns": [
    {
     "name": "id",
@@ -5632,7 +5632,7 @@
  "contract_scheduled_changes": {
   "name": "public.contract_scheduled_changes",
   "rls_enabled": true,
-  "rows": 15,
+  "rows": 405,
   "columns": [
    {
     "name": "id",
