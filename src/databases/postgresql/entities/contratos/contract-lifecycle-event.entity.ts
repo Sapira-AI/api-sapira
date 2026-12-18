@@ -11,9 +11,11 @@ import { Contract } from '@/databases/postgresql/entities/contratos/contract.ent
  * Policies (3): Users can insert lifecycle events for their holding contracts (INSERT, public); Users can update lifecycle events from their holding contracts (UPDATE, public); Users can view lifecycle events from their holding contracts (SELECT, public).
  * Índice no declarado (expresión/orden/método): CREATE INDEX idx_contract_lifecycle_events_contract_date ON public.contract_lifecycle_events USING btree (contract_id, effective_date DESC, created_at DESC)
  * Índice no declarado (expresión/orden/método): CREATE INDEX idx_contract_lifecycle_events_contract_effective ON public.contract_lifecycle_events USING btree (contract_id, effective_date DESC)
+ * Índice no declarado (expresión/orden/método): CREATE INDEX idx_contract_lifecycle_events_origin_quote ON public.contract_lifecycle_events USING btree ((((metadata -> 'origin'::text) ->> 'quote_id'::text))) WHERE (((metadata -> 'origin'::text) ->> 'quote_id'::text) IS NOT NULL)
  */
 @Index('idx_contract_lifecycle_events_contract_date', { synchronize: false })
 @Index('idx_contract_lifecycle_events_contract_effective', { synchronize: false })
+@Index('idx_contract_lifecycle_events_origin_quote', { synchronize: false })
 @Entity('contract_lifecycle_events')
 @Index('idx_contract_lifecycle_events_contract_id', ['contract_id'])
 @Index('idx_contract_lifecycle_events_holding_id', ['holding_id'])

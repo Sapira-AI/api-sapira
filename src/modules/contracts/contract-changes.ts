@@ -4115,6 +4115,57 @@ const sentRatePairs = (p: Planner, contractCurrency: string, invoiceCurrency: st
 	return pairs;
 };
 
+/** Ajustes vivos (UPSELL / DOWNSELL) que cuelgan de un ítem: los que su renovación toma en cuenta. */
+const renewalAdjustmentsOf = (items: ChangeItemRow[], item: ChangeItemRow) =>
+	items.filter(
+		(row) =>
+			row.related_item_id === item.id &&
+			DELTA_CATEGORIES.has(row.categoria ?? '') &&
+			!row.churn_date &&
+			!row.renewed_by_item_id &&
+			row.is_recurring !== false
+	);
+
+/** La renovación de `item` ya trae el valor de este ajuste: termina junto con él, después o no tiene fin (D3/MF-h). */
+const isAbsorbedBy = (adjustment: ChangeItemRow, item: ChangeItemRow) =>
+	Boolean(item.end_date) && (!adjustment.end_date || adjustment.end_date >= item.end_date!);
+
+/**
+ * Ítems del pedido que son ajustes ya incluidos en la renovación de su producto, que viene en el mismo pedido. No se renuevan aparte: el
+ * RENEWAL del producto nace al precio con el aumento y otro RENEWAL por el ajuste lo cobraría dos veces (soporte 16-12, Ofiplan S07229).
+ * No depende del orden del pedido. Un ajuste sin su producto en el pedido, o que termina antes que él, se renueva como siempre.
+ */
+export function adjustmentsInsideRenewal(items: ChangeItemRow[], requestedIds: string[]): Set<string> {
+	const requested = new Set(requestedIds);
+	const byId = new Map(items.map((item) => [item.id, item]));
+	const inside = (id: string, path: string[]): boolean => {
+		const row = byId.get(id);
+		const parent = row?.related_item_id ? byId.get(row.related_item_id) : undefined;
+
+		if (!row || !parent || !requested.has(parent.id) || path.includes(parent.id)) return false;
+		if (!isAbsorbedBy(row, parent) || !renewalAdjustmentsOf(items, parent).includes(row)) return false;
+
+		// Si el producto tampoco se renueva por sí mismo (es ajuste de otro), no absorbe a nadie.
+		return !inside(parent.id, [...path, parent.id]);
+	};
+
+	return new Set(requestedIds.filter((id) => inside(id, [id])));
+}
+
+/**
+ * Producto ya renovado del que cuelga este ajuste, cuando el ajuste termina el mismo día que él. Su renovación ya lo trae: un cambio de
+ * precio o cantidad que llega con el producto renovado se aplica también en la renovación (`planItemChange`, aviso `renewed_item_change`),
+ * pero el ajuste del período que termina queda sin marca de renovado. Renovarlo aparte cobraría el aumento dos veces desde que parte la
+ * renovación (soporte 18-12, SimpliRoute S07024: la factura del 25-01-2027 pasaba de 17.561,84 a 19.852,52). Un ajuste que termina
+ * después que su producto no entra: ese tramo no lo cubre la renovación y se sigue renovando como siempre.
+ */
+export function renewedProductOf(items: ChangeItemRow[], adjustment: ChangeItemRow): ChangeItemRow | null {
+	if (!DELTA_CATEGORIES.has(adjustment.categoria ?? '') || !adjustment.related_item_id) return null;
+	const parent = items.find((row) => row.id === adjustment.related_item_id);
+
+	return parent?.renewed_by_item_id && parent.end_date && adjustment.end_date === parent.end_date ? parent : null;
+}
+
 export function planRenewal(ctx: ChangeContext, req: ContractChangeRequestDto, options: PlanOptions = {}): ChangePlan {
 	const p = new Planner(ctx, req, 'renewal', options);
 	const refs = (req.change.items ?? []) as Array<Record<string, unknown>>;
@@ -4158,11 +4209,35 @@ export function planRenewal(ctx: ChangeContext, req: ContractChangeRequestDto, o
 		if (decision.action === 'skip' && !decision.reason?.trim())
 			p.error(`change.scheduled_change_decisions.${index}.reason`, 'Escribe el motivo para omitir el pacto');
 	}
+	const insideRenewal = adjustmentsInsideRenewal(
+		ctx.items,
+		refs.map((ref) => String(ref.item_id ?? ''))
+	);
+
 	for (const [index, ref] of refs.entries()) {
 		const field = `change.items.${index}`;
 		const item = p.findItem(String(ref.item_id ?? ''), `${field}.item_id`);
 
 		if (!item) continue;
+		if (insideRenewal.has(item.id)) {
+			p.warn(
+				'adjustment_inside_renewal',
+				`El ajuste de "${item.product_name}" ya está incluido en la renovación del producto: no se renueva aparte`
+			);
+			continue;
+		}
+		const renewedProduct = renewedProductOf(ctx.items, item);
+
+		if (renewedProduct) {
+			const successor = ctx.items.find((row) => row.id === renewedProduct.renewed_by_item_id);
+
+			p.block(
+				'adjustment_product_already_renewed',
+				`"${item.product_name}" ya se renovó${successor?.start_date ? ` desde el ${successor.start_date}` : ''}: su ajuste termina con él y no se renueva aparte`,
+				'Si el ajuste debe seguir, cámbialo en la renovación del producto'
+			);
+			continue;
+		}
 		if (item.is_recurring === false) {
 			p.error(`${field}.item_id`, `"${item.product_name}" no es recurrente: no se renueva`);
 			continue;
@@ -4199,16 +4274,9 @@ export function planRenewal(ctx: ChangeContext, req: ContractChangeRequestDto, o
 		// Los ajustes vivos del ítem madre que llegan a su fin se absorben: la renovación parte del valor vigente (S3-15 "valor anterior").
 		// D3/MF-h: un ajuste que termina DESPUÉS del madre también se absorbe y se corta al fin del madre (sin doble cobro desde la
 		// renovación); uno que termina ANTES no se absorbe y se avisa (`adjustment_not_absorbed`) con su fin, en vez de ignorarlo en silencio.
-		const adjustments = ctx.items.filter(
-			(row) =>
-				row.related_item_id === item.id &&
-				DELTA_CATEGORIES.has(row.categoria ?? '') &&
-				!row.churn_date &&
-				!row.renewed_by_item_id &&
-				row.is_recurring !== false
-		);
-		const children = adjustments.filter((row) => !row.end_date || row.end_date >= item.end_date!);
-		const notAbsorbed = adjustments.filter((row) => row.end_date && row.end_date < item.end_date!);
+		const adjustments = renewalAdjustmentsOf(ctx.items, item);
+		const children = adjustments.filter((row) => isAbsorbedBy(row, item));
+		const notAbsorbed = adjustments.filter((row) => !isAbsorbedBy(row, item));
 
 		if (notAbsorbed.length)
 			p.warn(

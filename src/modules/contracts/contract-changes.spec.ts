@@ -580,6 +580,236 @@ describe('renewal (M3, mismo precio)', () => {
 			expect(absorbed(plan)).toEqual([LICENCIA, 'adj-1', 'adj-2']);
 		});
 
+		describe('el producto y su ajuste en el mismo pedido (soporte 16-12, Ofiplan S07229: el aumento se cobraba dos veces)', () => {
+			/** Los cuatro ítems de Ofiplan: PATHFINDER+ 7 × 968 con 10 % de descuento y +130,68 neto; WSP PRO 1 × 1.449,47 y +72,47. */
+			const ofiplan = () => [
+				itemRow({
+					quantity: 7,
+					unit_price: 968,
+					annual_unit_price: 11616,
+					monthly_price: 6098.4,
+					final_price: 36590.4,
+					term_months: 6,
+					start_date: '2026-07-01',
+					discount_type: 'Porcentaje',
+					discount_value: 10,
+				}),
+				adjustment({
+					id: 'adj-pf',
+					quantity: 7,
+					unit_price: 130.68,
+					annual_unit_price: 1568.16,
+					monthly_price: 914.76,
+					final_price: 914.76,
+					start_date: '2026-12-01',
+					term_months: 1,
+					adjustment_kind: 'price',
+					resulting_unit_price: 1113.2,
+					resulting_discount_pct: 10,
+				}),
+				itemRow({
+					id: SOPORTE,
+					product_name: 'WSP PRO',
+					quantity: 1,
+					unit_price: 1449.47,
+					annual_unit_price: 17393.64,
+					monthly_price: 1449.47,
+					final_price: 8696.82,
+					term_months: 6,
+					start_date: '2026-07-01',
+					discount_type: null,
+					discount_value: 0,
+				}),
+				adjustment({
+					id: 'adj-wsp',
+					product_name: 'WSP PRO',
+					related_item_id: SOPORTE,
+					quantity: 1,
+					unit_price: 72.47,
+					annual_unit_price: 869.64,
+					monthly_price: 72.47,
+					final_price: 72.47,
+					start_date: '2026-12-01',
+					term_months: 1,
+					adjustment_kind: 'price',
+					resulting_unit_price: 1521.94,
+					resulting_discount_pct: 0,
+				}),
+			];
+			const renewRefs = (items: Array<ReturnType<typeof itemRow>>, refs: Array<Record<string, unknown>>) =>
+				planChange(context({ items, invoices: [] }), request({ type: 'renewal', items: refs as never }, { reason: 'ok' }));
+			const monthly = (plan: ChangePlan) =>
+				inserted(plan).reduce(
+					(sum, item) => sum + Number(item.quantity) * Number(item.unit_price) * (1 - Number(item.discount_value ?? 0) / 100),
+					0
+				);
+
+			it.each([
+				['en el orden del formulario', [LICENCIA, 'adj-pf', SOPORTE, 'adj-wsp']],
+				['con los ajustes primero', ['adj-pf', 'adj-wsp', SOPORTE, LICENCIA]],
+				['solo los productos', [LICENCIA, SOPORTE]],
+			])('un solo RENEWAL por producto al valor vigente: %s', (_name, ids) => {
+				const plan = renewRefs(
+					ofiplan(),
+					ids.map((item_id) => ({ item_id, term_months: 6 }))
+				);
+
+				expect(plan.preview.blockers).toEqual([]);
+				expect(inserted(plan)).toHaveLength(2);
+				expect(inserted(plan).find((item) => item.renews_item_id === LICENCIA)).toMatchObject({
+					categoria: 'RENEWAL',
+					quantity: 7,
+					unit_price: 1113.2,
+				});
+				expect(inserted(plan).find((item) => item.renews_item_id === SOPORTE)).toMatchObject({
+					categoria: 'RENEWAL',
+					quantity: 1,
+					unit_price: 1521.94,
+				});
+				expect(monthly(plan)).toBeCloseTo(8535.1, 2);
+				expect([...absorbed(plan)].sort()).toEqual([LICENCIA, SOPORTE, 'adj-pf', 'adj-wsp'].sort());
+			});
+
+			it('lo avisa en la vista previa, y solo cuando el ajuste venía en el pedido', () => {
+				const codes = (ids: string[]) =>
+					renewRefs(
+						ofiplan(),
+						ids.map((item_id) => ({ item_id }))
+					).preview.warnings.map((warning) => warning.code);
+
+				expect(codes([LICENCIA, 'adj-pf'])).toContain('adjustment_inside_renewal');
+				expect(codes([LICENCIA])).not.toContain('adjustment_inside_renewal');
+			});
+
+			it('cantidad agregada como ajuste (S07742: 5 + 1) → un solo RENEWAL de 6', () => {
+				const plan = renewRefs(
+					[
+						itemRow({ quantity: 5, unit_price: 100, monthly_price: 500, final_price: 6000 }),
+						adjustment({ quantity: 1, unit_price: 100, monthly_price: 100, final_price: 600, adjustment_kind: 'quantity' }),
+					],
+					[{ item_id: 'adj-1' }, { item_id: LICENCIA }]
+				);
+
+				expect(inserted(plan)).toHaveLength(1);
+				expect(inserted(plan)[0]).toMatchObject({ quantity: 6, unit_price: 100 });
+			});
+
+			it('un ajuste sin su producto en el pedido se renueva solo', () => {
+				const plan = renewRefs(ofiplan(), [{ item_id: 'adj-pf' }]);
+
+				expect(inserted(plan)).toHaveLength(1);
+				expect(inserted(plan)[0]).toMatchObject({ renews_item_id: 'adj-pf', quantity: 7, unit_price: 130.68 });
+			});
+
+			/**
+			 * Segundo camino del mismo cobro doble (soporte 18-12, SimpliRoute S07024). El producto ya estaba renovado cuando llegó el cambio
+			 * de precio: la API lo aplicó en lo que queda del período y también en la renovación. El ajuste del período quedó sin marca de
+			 * renovado y Renovar lo ofrecía solo: al confirmarlo nacía otro ajuste desde el 25-01-2027 sobre una renovación que ya lo trae.
+			 */
+			describe('el producto ya se renovó y la renovación ya trae el ajuste (soporte 18-12, SimpliRoute S07024)', () => {
+				const RENOVACION = '7b13a9f5-0000-4000-8000-000000000001';
+				const s07024 = () => [
+					itemRow({
+						categoria: 'RENEWAL',
+						quantity: 17,
+						unit_price: 774.4,
+						annual_unit_price: 9292.8,
+						monthly_price: 13164.8,
+						final_price: 78988.8,
+						term_months: 6,
+						start_date: '2026-07-25',
+						end_date: '2027-01-24',
+						discount_type: null,
+						discount_value: 0,
+						renewed_by_item_id: RENOVACION,
+					}),
+					adjustment({
+						id: 'adj-periodo',
+						quantity: 17,
+						unit_price: 116.16,
+						annual_unit_price: 1393.92,
+						monthly_price: 1974.72,
+						final_price: 1974.72,
+						term_months: 1,
+						start_date: '2026-12-25',
+						end_date: '2027-01-24',
+						adjustment_kind: 'price',
+						resulting_unit_price: 890.56,
+					}),
+					itemRow({
+						id: RENOVACION,
+						categoria: 'RENEWAL',
+						quantity: 17,
+						unit_price: 774.4,
+						annual_unit_price: 9292.8,
+						monthly_price: 13164.8,
+						final_price: 157977.6,
+						term_months: 12,
+						start_date: '2027-01-25',
+						end_date: '2028-01-24',
+						discount_type: null,
+						discount_value: 0,
+					}),
+					adjustment({
+						id: 'adj-renovacion',
+						related_item_id: RENOVACION,
+						quantity: 17,
+						unit_price: 116.16,
+						annual_unit_price: 1393.92,
+						monthly_price: 1974.72,
+						final_price: 23696.64,
+						term_months: 12,
+						start_date: '2027-01-25',
+						end_date: '2028-01-24',
+						adjustment_kind: 'price',
+						resulting_unit_price: 890.56,
+					}),
+				];
+
+				it('pedir solo el ajuste del período no crea nada: se bloquea y dice dónde cambiarlo', () => {
+					const plan = renewRefs(s07024(), [{ item_id: 'adj-periodo' }]);
+
+					// Antes: un RENEWAL de 17 × 116,16 desde el 25-01-2027, sobre la renovación que ya suma esos 1.974,72 al mes.
+					expect(inserted(plan)).toEqual([]);
+					expect(plan.preview.blockers).toEqual([
+						{
+							code: 'adjustment_product_already_renewed',
+							message: '"Licencia" ya se renovó desde el 2027-01-25: su ajuste termina con él y no se renueva aparte',
+							next_step: 'Si el ajuste debe seguir, cámbialo en la renovación del producto',
+						},
+					]);
+				});
+
+				it('el ajuste de la renovación sí se renueva con ella a su vencimiento: un solo RENEWAL a 890,56', () => {
+					const plan = renewRefs(s07024(), [{ item_id: RENOVACION }, { item_id: 'adj-renovacion' }]);
+
+					expect(plan.preview.blockers).toEqual([]);
+					expect(inserted(plan)).toHaveLength(1);
+					expect(inserted(plan)[0]).toMatchObject({ renews_item_id: RENOVACION, quantity: 17, unit_price: 890.56 });
+				});
+
+				it('un ajuste que termina después que su producto ya renovado se sigue renovando solo', () => {
+					const [base, adj, successor] = s07024();
+					const plan = renewRefs([base, { ...adj, end_date: '2027-07-24', term_months: 7 }, successor], [{ item_id: 'adj-periodo' }]);
+
+					expect(plan.preview.blockers).toEqual([]);
+					expect(inserted(plan)).toHaveLength(1);
+					expect(inserted(plan)[0]).toMatchObject({ renews_item_id: 'adj-periodo', quantity: 17, unit_price: 116.16 });
+				});
+			});
+
+			it('un ajuste que termina antes que su producto no está incluido en la renovación: se renueva aparte y se avisa', () => {
+				const [base, adj] = ofiplan();
+				const plan = renewRefs(
+					[base, { ...adj, start_date: '2026-11-01', end_date: '2026-11-30' }],
+					[{ item_id: LICENCIA }, { item_id: 'adj-pf' }]
+				);
+
+				expect(inserted(plan).map((item) => item.renews_item_id)).toEqual([LICENCIA, 'adj-pf']);
+				expect(plan.preview.warnings.map((warning) => warning.code)).toContain('adjustment_not_absorbed');
+			});
+		});
+
 		it('un ajuste con otra cuenta que su ítem (SimpliRoute CTR-2026-61) no se pierde: su valor entra en el RENEWAL y la vista previa lo avisa', () => {
 			const plan = renew([
 				itemRow({ account: 'Colombia', auto_renew: true }),
