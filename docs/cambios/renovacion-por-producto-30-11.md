@@ -112,3 +112,20 @@ de año ya corren con este código.
 - **Registros reales**: no se migra nada. La marca guardada en los ajustes se deja como está (9 con la marca encendida en SimpliRoute);
   simplemente no se lee.
 - **Qué lo verifica**: los tests de arriba y la simulación de solo lectura sobre los 69 productos.
+
+## 16-12 · El producto y su ajuste en el mismo pedido (soporte, Ofiplan S07229)
+
+Renovar a mano un producto junto con su ajuste vigente cobraba el aumento dos veces: el producto se renovaba al valor que ya lo incluye y
+el ajuste, además, por separado (factura del 25-01-2027 en 9.522,33 MXN en vez de 8.535,10). La renovación automática y los cambios
+programados no lo hacían, porque dejan fuera los ajustes.
+
+- **API (`planRenewal`)**: `adjustmentsInsideRenewal` reconoce los ajustes cuyo producto va en el mismo pedido y los absorbe. No se renuevan
+  aparte, en cualquier orden, y la vista previa lo avisa con `adjustment_inside_renewal`. Un ajuste se sigue renovando solo si su producto
+  no va en el pedido (por ejemplo, ya se renovó) o si termina antes que él.
+- **Front (`_lib/cambios.ts`)**: `renewableItems` no lista ni preselecciona un aumento que su producto incluye; la fila del producto dice
+  "Incluye su ajuste…" (`includedAdjustments`).
+- **"Precio nuevo" (`priceAtRenewal`)**: la fila parte del ítem más los ajustes que su renovación incluye, aunque aún no empiecen, con la
+  misma regla de `planRenewal` (`currentListPrice`). Antes salía del producto a hoy y confirmar sin cambiar nada registraba una rebaja.
+  Si cambia la regla en la API, cambia también ahí.
+- **Verificación**: simulación en solo lectura sobre los 272 contratos expuestos. Producto + ajuste da lo mismo que solo el producto en
+  todos, y "Precio nuevo" sin cambios no crea ningún ajuste (antes lo creaba en 218).
