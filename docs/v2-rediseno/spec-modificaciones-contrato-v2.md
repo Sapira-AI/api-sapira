@@ -630,7 +630,12 @@ tope, `invoice_line_mode`; estándar fijo viaja con `unit_amount`). Estados: Act
 - **Por Emitir** desde el corte: se quitan las líneas del ítem y sus ajustes y el generador crea las del modelo nuevo (fusión F3; una fila por
   tramo en `per_tier`). Los **consumos** registrados desde el corte pasan al RENEWAL (`move_consumption`) y esos períodos se tarifan con la
   cantidad registrada. Con modelo nuevo de cantidad fija y correcciones de cantidad desde el corte: bloqueo `quantity_corrections_after_cut`.
-  Emitidas después del corte → `issued_after_effective_date`. Líneas editadas a mano se reemplazan (aviso `manual_edit_replaced`).
+  Emitidas después del corte → `issued_after_effective_date`. Líneas editadas a mano se reemplazan (aviso `manual_edit_replaced`): el plan
+  las quita igual que las demás (`forceManual`; antes quedaban y el período se cobraba dos veces, F22 del 28-12).
+  **Cada línea rehecha vuelve a la Por Emitir que ya cobraba ese período** (`keepPeriodInvoice` / `periodTarget`, F22, Ransa Ecuador
+  CTR-2026-433-ECUADOR): la factura conserva su fecha de emisión aunque se haya reprogramado a otro mes o ya haya pasado, y no se crea ni se
+  anula ninguna. Rige cuando el modo de cobro no cambia, también en la corrección del modelo mal cargado (`item_update` con `price`); con
+  otro modo de cobro las fechas siguen al modo nuevo y vale la regla del mes (`mergeTarget`), igual que para un período sin factura.
 - **MRR** = el nuevo monto base del plan: el modelo nuevo tarifado a la **cantidad base** (`quantity` del pedido o la del ítem) y mensualizado
   (`pricedMonthlyEquivalent`, con el descuento %). Con tramos es el precio por tramos de esa cantidad (no el consumo de un mes): p. ej. 50
   vehículos con tramos 1–40 a 35 y 41+ a 30 → 1.700. El RENEWAL guarda `renewal_base_unit_price` (mensual anterior ÷ cantidad del original) y el
