@@ -226,4 +226,69 @@ describe('modelo de precio con facturas por emitir reprogramadas (Ransa Ecuador 
 			expect(november).toHaveLength(1);
 		});
 	});
+
+	/**
+	 * Pregunta de soporte del 29-12 (SimpliRoute CTR-2026-86, WATCHTOWER anticipado): la factura de origen de un período está dentro de una
+	 * unificada que se adelantó (origen del 01-11, unificada del 18-10) y ya tiene borrador en el ERP. El cambio queda bloqueado y, mientras
+	 * tanto, la vista previa muestra ese período como factura nueva: el origen no es editable y no recibe la línea. Con el borrador
+	 * restablecido el origen vuelve a ser editable y el período regresa a él: no se duplica.
+	 */
+	describe('período dentro de una unificada adelantada', () => {
+		const volume = { model: 'volume', quantity_type: 'fixed', tiers: [{ from: 1, to: null, per_unit_amount: UNIT, flat_amount: 0 }] };
+		const withUnified = (state: 'in_erp' | 'editable') => {
+			const advance = ecuador({ today: '2026-10-05' });
+			const pending = months.map((ym) => pendingInvoice(ym, `${ym}-01`));
+			const november = pending.find((invoice) => invoice.id === 'inv-2026-11')!;
+
+			advance.items = advance.items.map((item) => ({ ...item, billing_method: 'Anticipado' }));
+			advance.invoices = [
+				...pending.map((invoice) =>
+					invoice === november
+						? {
+								...invoice,
+								is_active: false,
+								consolidated_into_invoice_id: 'uni-11',
+								unified_issue_date: '2026-10-18',
+								unified_state: state,
+							}
+						: invoice
+				),
+				{
+					...november,
+					id: 'uni-11',
+					invoice_type: 'Unificada',
+					issue_date: '2026-10-18',
+					odoo_invoice_id: state === 'in_erp' ? 204506 : null,
+					lines: november.lines.map((line) => ({ ...line, id: 'uni-line-2026-11', invoice_id: 'uni-11' })),
+				} as ChangeInvoiceRow,
+			];
+
+			return planChange(
+				advance,
+				request({ type: 'price_model_change', items: [{ item_id: ITEM, price: volume }] } as never, {
+					effective_date: '2026-10-01',
+					reason: 'Pasa a volumen',
+				})
+			);
+		};
+
+		it('con borrador en el ERP el cambio se bloquea; la vista previa muestra el período como factura nueva porque el origen no se puede tocar', () => {
+			const plan = withUnified('in_erp');
+
+			expect(plan.preview.blockers.map((blocker) => blocker.code)).toContain('unified_invoice_in_erp');
+			expect(ops(plan, 'delete_line').map((op) => op.line_id)).not.toContain('line-2026-11');
+			expect(plan.preview.invoices.created.map((row) => row.issue_date)).toEqual(['2026-11-01']);
+		});
+
+		it('con el borrador restablecido el período vuelve a su factura de origen: nada se crea ni se anula', () => {
+			const plan = withUnified('editable');
+
+			expect(plan.preview.blockers).toEqual([]);
+			expect(codes(plan)).toContain('unified_resync');
+			expect(destinations(plan)).toEqual(Object.fromEntries(months.slice(1).map((ym) => [ym, `inv-${ym}`])));
+			expect(ops(plan, 'delete_line').map((op) => op.line_id)).toContain('line-2026-11');
+			expect(plan.preview.invoices.created).toEqual([]);
+			expect(plan.preview.invoices.cancelled).toEqual([]);
+		});
+	});
 });
