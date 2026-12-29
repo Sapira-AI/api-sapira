@@ -1548,6 +1548,11 @@ class Planner {
 	mergeIntoPast = false;
 	/** Tramo previo de un aumento (clave del ítem nuevo → Por Emitir): va a la factura cuya línea actualiza el mismo cambio. */
 	cycleTargets = new Map<string, string>();
+	/**
+	 * Línea de un producto que el cambio rehace (clave del ítem que la genera + inicio del período → Por Emitir que ya cobraba ese
+	 * período): vuelve a esa misma factura, sin mirar su fecha de emisión (F22, Ransa Ecuador 21-12: una Por Emitir reprogramada a otro mes).
+	 */
+	private readonly periodTargets = new Map<string, string>();
 	/** Texto de la línea del producto (clave del ítem nuevo → línea de referencia) para las líneas que el cambio le agrega (`productGlosa`). */
 	glosaBases = new Map<string, GlosaBase>();
 	/** Ítems de ciclo propio (§9.3.9), existentes y nuevos (`new:N`): `mergeTarget` solo los funde con PE de la misma fecha exacta. */
@@ -2573,7 +2578,10 @@ class Planner {
 			: null;
 
 		// El tramo suelto (S3-17) nunca se fusiona: es una factura propia el día de inicio del ítem.
-		const mergeInto = invoices.map((invoice, index) => (stubs.has(index) ? null : (this.cycleTarget(invoice) ?? this.mergeTarget(invoice))));
+		// Una línea que el cambio rehace vuelve a la factura que ya cobraba su período (F22); el resto sigue la regla del mes.
+		const mergeInto = invoices.map((invoice, index) =>
+			stubs.has(index) ? null : (this.cycleTarget(invoice) ?? this.periodTarget(invoice) ?? this.mergeTarget(invoice))
+		);
 
 		// Tasa fija (Domi 08-10): avisa, no bloquea (la tasa se exige al emitir), y en UN solo aviso. Las líneas que se suman a una Por Emitir
 		// heredan su tasa (S6-2, F3) y no cuentan; los avisos por período del generador se reemplazan por este resumen.
@@ -2834,6 +2842,37 @@ class Planner {
 			fixed_rates: restored.map((invoice) => (fixed && invoice.fx !== null && invoice.fx !== 1 ? invoice.fx : null)),
 			merge_into: mergeInto,
 		});
+	}
+
+	/**
+	 * Anota que la línea `line` de `invoice`, que el cambio quita para rehacerla, vuelve a esa factura cuando el generador la cree de nuevo
+	 * para el ítem `itemKey` (el mismo ítem en una corrección; el que lo continúa en un cambio de modelo). Solo sirve si el período de la
+	 * línea no cambia: con otro modo de cobro u otra frecuencia no se anota y rige la regla del mes (`mergeTarget`).
+	 */
+	keepPeriodInvoice(itemKey: string, invoice: ChangeInvoiceRow, line: ChangeInvoiceLineRow) {
+		if (line.billing_period_start) this.periodTargets.set(`${itemKey}|${line.billing_period_start}`, invoice.id);
+	}
+
+	/**
+	 * Por Emitir a la que vuelve una factura generada cuyas líneas son todas de un período que el cambio rehace (`periodTargets`): la que
+	 * ya cobraba ese período del producto, aunque se haya reprogramado a otro mes o su emisión ya haya pasado. null si las líneas no
+	 * comparten destino o la factura ya no recibe líneas (moneda o documento distintos, facturada por OC): sigue la regla del mes.
+	 */
+	periodTarget(invoice: PreviewInvoice): string | null {
+		if (!this.periodTargets.size) return null;
+		const targets = new Set(invoice.lines.map((line) => this.periodTargets.get(`${line.item_key}|${line.billing_period_start}`) ?? null));
+		const [targetId] = [...targets];
+
+		if (targets.size !== 1 || !targetId) return null;
+		const row = this.ctx.invoices.find((candidate) => candidate.id === targetId);
+
+		return row &&
+			isEditablePending(row) &&
+			!isPartialBilled(row) &&
+			upper(row.invoice_currency) === upper(invoice.currency) &&
+			(row.document_type ?? 'FACTURA') === invoice.document_type
+			? row.id
+			: null;
 	}
 
 	/**
@@ -6593,15 +6632,24 @@ export function planPriceModelChange(ctx: ChangeContext, req: ContractChangeRequ
 					'adjustments_absorbed',
 					`"${item.product_name}" tiene ${children.length} ajuste(s) vigentes: terminan con el corte y el modelo nuevo los reemplaza`
 				);
-			// Por Emitir del original (y sus ajustes) desde el corte: se quitan sus líneas; el generador crea las del modelo nuevo.
+			// Por Emitir del original (y sus ajustes) desde el corte: se quitan sus líneas; el generador crea las del modelo nuevo. También las
+			// editadas a mano (§9.3.11, aviso `manual_edit_replaced`): dejarlas cobraba el período dos veces (F22, Ransa Ecuador 21-12). Con el
+			// mismo modo de cobro, cada período vuelve a la factura que ya lo cobraba; con otro modo, las fechas siguen al modo nuevo.
+			const sameMethod = billingMethod === methodBefore;
+
+			p.forceManual = true;
 			for (const invoice of ctx.invoices.filter(isEditablePending)) {
 				const lines = invoice.lines.filter(
 					(line) => line.contract_item_id && cutIds.has(line.contract_item_id) && (line.billing_period_start ?? '') >= cut
 				);
 
 				if (!lines.length || p.skipPartial(invoice)) continue;
-				for (const line of lines) p.deleteLine(invoice, line);
+				for (const line of lines) {
+					if (sameMethod) p.keepPeriodInvoice(key, invoice, line);
+					p.deleteLine(invoice, line);
+				}
 			}
+			p.forceManual = false;
 			if (recorded.length) {
 				p.ops.push({ kind: 'move_consumption', from_item_id: item.id, to_key: key, from_period: cut });
 				p.warn(
@@ -8785,10 +8833,17 @@ function planPriceModelCorrection(ctx: ChangeContext, req: ContractChangeRequest
 
 		if (!p.blockers.length && !p.errors.length) {
 			// Las líneas del ítem salen de todas sus Por Emitir (también las editadas a mano) y el generador las rehace con el modelo correcto,
-			// fundidas en las mismas facturas.
+			// cada una en la factura que ya cobraba su período, aunque se haya reprogramado a otro mes (F22, Ransa Ecuador 21-12). Si además
+			// cambia el modo de cobro, las fechas siguen al modo nuevo: rige la regla del mes.
+			const sameMethod = billingMethod === (item.billing_method ?? 'Anticipado');
+
 			p.forceManual = true;
 			p.mergeIntoPast = true;
-			for (const invoice of pending) for (const line of ownLines(invoice)) p.deleteLine(invoice, line);
+			for (const invoice of pending)
+				for (const line of ownLines(invoice)) {
+					if (sameMethod) p.keepPeriodInvoice(item.id, invoice, line);
+					p.deleteLine(invoice, line);
+				}
 			p.ops.push({ kind: 'update_item', item_id: item.id, set });
 			p.ops.push({
 				kind: 'set_item_price',
