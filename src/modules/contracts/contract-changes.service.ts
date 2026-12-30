@@ -591,6 +591,8 @@ export class ContractChangesService {
 			'set_item_price',
 			// `price_model_change`: los consumos pasan al RENEWAL ya insertado.
 			'move_consumption',
+			// "Actualizar el precio": la renovación ya creada se re-enlaza al tramo nuevo (ya insertado) y queda con su unitario base.
+			'set_renewal_base',
 			// §9.3.3: pausas después de los ítems (el devengo las lee al reconstruirse, después de todo).
 			'insert_pause',
 			'update_pause',
@@ -908,6 +910,29 @@ export class ContractChangesService {
 							id,
 							holdingId,
 							item.renewal_base_unit_price,
+						]);
+					break;
+				}
+				case 'set_renewal_base': {
+					// "Actualizar el precio" (F23): unitario base del RENEWAL para `apply_renewal_price_split` y, con `renews_key`, el enlace de
+					// la renovación ya creada con el tramo nuevo (la cadena producto → tramo → renovación queda en una sola línea).
+					if (op.renews_key) {
+						const predecessor = resolveKey(op.renews_key);
+
+						await runner.query(`UPDATE contract_items SET renewed_by_item_id = $3 WHERE id = $1 AND holding_id = $2`, [
+							predecessor,
+							holdingId,
+							op.item_id,
+						]);
+						await runner.query(
+							`UPDATE contract_items SET renews_item_id = $3, renewal_base_unit_price = $4 WHERE id = $1 AND holding_id = $2`,
+							[op.item_id, holdingId, predecessor, op.renewal_base_unit_price]
+						);
+					} else
+						await runner.query(`UPDATE contract_items SET renewal_base_unit_price = $3 WHERE id = $1 AND holding_id = $2`, [
+							op.item_id,
+							holdingId,
+							op.renewal_base_unit_price,
 						]);
 					break;
 				}

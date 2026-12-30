@@ -800,6 +800,12 @@ export const NEW_ENTITY_KEY = 'new:entity';
 
 export type WriteOp =
 	| { kind: 'insert_item'; item: NewItemRow }
+	/**
+	 * "Actualizar el precio" (`price_update`, F23): unitario base de un RENEWAL para que el devengo separe su delta de precio
+	 * (`apply_renewal_price_split`). Con `renews_key`, además re-enlaza la renovación ya creada con el tramo nuevo que queda entre el
+	 * producto y ella (`renewed_by_item_id` del tramo y `renews_item_id` de la renovación): la cadena sigue siendo una sola.
+	 */
+	| { kind: 'set_renewal_base'; item_id: string; renews_key?: string; renewal_base_unit_price: number | null }
 	| {
 			kind: 'update_item';
 			item_id: string;
@@ -6342,7 +6348,85 @@ export function planItemChange(ctx: ChangeContext, req: ContractChangeRequestDto
 export const PRICE_MODEL_CHANGE_CODES = {
 	same_model: 'price_model_unchanged',
 	corrections_on_fixed: 'quantity_corrections_after_cut',
+	update_changes_model: 'price_update_changes_model',
 } as const;
+
+/**
+ * "Actualizar el precio" (`price_update: true`, F23, Domi 30-12): el mismo modelo con valores nuevos. Error si el pedido cambia el modelo, el
+ * tipo de cantidad o la métrica (eso es "Cambiar el modelo de precio") o si el producto no tiene modelo de precio.
+ */
+function priceUpdateMismatch(item: ChangeItemRow, current: PriceSpec | null, next: PriceSpec | null): string | null {
+	if (!next) return null;
+	if (!current) return `"${item.product_name}" no tiene modelo de precio: su precio se cambia con "Cambió el precio" del producto`;
+	if (
+		current.model !== next.model ||
+		current.quantity_type !== next.quantity_type ||
+		(current.billable_metric_id ?? null) !== (next.billable_metric_id ?? null)
+	)
+		return `Actualizar el precio conserva el modelo de "${item.product_name}" (${priceModelName(current.model, current.quantity_type)}): para cambiarlo usa "Cambiar el modelo de precio"`;
+
+	return null;
+}
+
+/** Cantidades escritas a mano que "Actualizar el precio" conserva: por período, en las Por Emitir editables del producto desde `from`. */
+function manualQuantities(ctx: ChangeContext, itemId: string, from: string): Map<string, number> {
+	const kept = new Map<string, number>();
+
+	for (const invoice of ctx.invoices.filter(isEditablePending)) {
+		if (isPartialBilled(invoice)) continue;
+		for (const line of invoice.lines) {
+			const period = line.billing_period_start ?? '';
+
+			if (line.contract_item_id !== itemId || line.quantity_source !== 'manual' || !period || period < from) continue;
+			kept.set(period, round6((kept.get(period) ?? 0) + num(line.quantity)));
+		}
+	}
+
+	return kept;
+}
+
+/** Consumo del producto que continúa: el registrado más la cantidad escrita a mano de cada período sin consumo (solo para tarifar). */
+const withManualQuantities = (recorded: ConsumptionInput[], manual: Map<string, number>): ConsumptionInput[] => [
+	...recorded,
+	...[...manual]
+		.filter(([period]) => !recorded.some((entry) => String(entry.period_start).slice(0, 10) === period))
+		.map(([period, quantity]) => ({ period_start: period, quantity, amount_override: null, unit_price: null, apply_item_discount: true })),
+];
+
+/** Las líneas que el generador rehízo con una cantidad escrita a mano siguen marcadas como editadas a mano. */
+function keepManualSource(p: Planner, key: string, manual: Map<string, number>) {
+	if (!manual.size) return;
+	for (const op of p.ops) {
+		if (op.kind !== 'create_invoices') continue;
+		for (const invoice of op.invoices)
+			for (const line of invoice.lines) {
+				if (line.item_key !== key || !manual.has(line.billing_period_start)) continue;
+				// `manual` no es un origen del motor (lo escribe el editor de facturas): la fila se guarda con él, como estaba antes del cambio.
+				(line as { quantity_source?: string }).quantity_source = 'manual';
+			}
+	}
+}
+
+/** Avisos de "Actualizar el precio" sobre lo que conserva: cantidades a mano y consumos con unitario o monto propio del período. */
+function warnKeptOnUpdate(p: Planner, name: string, manual: Map<string, number>, recorded: ConsumptionInput[]) {
+	if (manual.size)
+		p.warn(
+			'manual_quantity_kept',
+			`Las líneas de "${name}" editadas a mano (${[...manual.keys()].sort().join(', ')}) conservan su cantidad y se tarifan con el precio nuevo`
+		);
+	const own = recorded.filter(
+		(entry) =>
+			(entry.unit_price !== null && entry.unit_price !== undefined) || (entry.amount_override !== null && entry.amount_override !== undefined)
+	);
+
+	if (own.length)
+		p.warn(
+			'consumption_own_price_kept',
+			`El consumo de "${name}" de ${own
+				.map((entry) => String(entry.period_start).slice(0, 10))
+				.join(', ')} tiene un unitario o monto propio del período: se conserva. Para aplicar el precio nuevo, corrige ese consumo`
+		);
+}
 
 /**
  * `price_model_change` (Domi 05-10, spec-modificaciones-contrato-v2 §9.3.11): cambiar el modelo de precio de UN ítem recurrente vigente
@@ -6365,14 +6449,25 @@ export const PRICE_MODEL_CHANGE_CODES = {
  * el mismo aviso que cualquier cambio (`closeInvoiceWarnings`).
  */
 export function planPriceModelChange(ctx: ChangeContext, req: ContractChangeRequestDto): ChangePlan {
+	const updateRef = ((req.change.items ?? []) as Array<Record<string, unknown>>)[0];
+
+	// "Actualizar el precio" desde el primer período del producto: no hay nada antes que cortar, el producto se reescribe en su lugar.
+	if (updateRef?.price_update === true) {
+		const target = ctx.items.find((row) => row.id === String(updateRef.item_id ?? ''));
+
+		if (target?.start_date && req.effective_date <= target.start_date) return planPriceModelCorrection(ctx, req);
+	}
 	const p = new Planner(ctx, req, 'price_model_change');
 	const refs = (req.change.items ?? []) as Array<Record<string, unknown>>;
 	const field = 'change.items.0';
 	const ref = refs[0] ?? {};
+	// "Actualizar el precio" (F23): mismo modelo con valores nuevos; también sobre un producto ya renovado y conservando cantidades a mano.
+	const priceUpdate = ref.price_update === true;
 	const contractAnchor = anchorDayOf(ctx.contract, ctx.items);
 	let mrrDelta = 0;
 	let engineItem: NewItemRow | null = null;
 	let summary: Record<string, unknown> = {};
+	let keptManual: { key: string; periods: Map<string, number> } | null = null;
 
 	p.assertState();
 	if (req.origin?.type && req.origin.type !== 'manual') p.error('origin.type', 'El cambio de modelo de precio se registra a mano');
@@ -6407,6 +6502,18 @@ export function planPriceModelChange(ctx: ChangeContext, req: ContractChangeRequ
 		p.error(`${field}.billing_method`, 'Modo de cobro inválido: Anticipado o Vencido');
 		valid = false;
 	}
+	if (priceUpdate && item) {
+		const mismatch = priceUpdateMismatch(item, current, specDto);
+
+		if (mismatch) {
+			p.error(`${field}.price.model`, mismatch, PRICE_MODEL_CHANGE_CODES.update_changes_model);
+			valid = false;
+		}
+		if (requestedMethod !== null && methodValid && requestedMethod !== methodBefore) {
+			p.error(`${field}.billing_method`, 'Actualizar el precio no cambia el modo de cobro: usa "Cambió cuándo se factura"');
+			valid = false;
+		}
+	}
 
 	if (item && spec && valid) {
 		if (isMetered(spec)) {
@@ -6424,11 +6531,25 @@ export function planPriceModelChange(ctx: ChangeContext, req: ContractChangeRequ
 	}
 
 	if (item && specDto && !methodOnly && sameSpec(specDto))
-		p.error(`${field}.price`, `"${item.product_name}" ya tiene ese modelo de precio`, PRICE_MODEL_CHANGE_CODES.same_model);
+		p.error(
+			`${field}.price`,
+			priceUpdate
+				? `"${item.product_name}" ya tiene esos valores: cambia al menos uno`
+				: `"${item.product_name}" ya tiene ese modelo de precio`,
+			PRICE_MODEL_CHANGE_CODES.same_model
+		);
 
-	if (item && (spec || methodOnly) && valid && item.is_recurring !== false && item.start_date && p.assertRemovable(item)) {
+	if (item && (spec || methodOnly) && valid && item.is_recurring !== false && item.start_date && p.assertRemovable(item, priceUpdate)) {
 		const anchor = anchorOfItem(item, contractAnchor);
 		const cut = nextPeriodStart(engineShape(item), anchor, p.effective);
+		// Producto ya renovado (solo "Actualizar el precio"): el precio nuevo rige en los períodos que le quedan; la renovación sigue igual.
+		const successor = item.renewed_by_item_id ? (ctx.items.find((row) => row.id === item.renewed_by_item_id) ?? null) : null;
+
+		if (item.renewed_by_item_id && (!successor || !item.end_date || successor.start_date !== addDays(item.end_date, 1)))
+			p.block(
+				'item_already_renewed',
+				`"${item.product_name}" ya fue renovado y su renovación no parte al día siguiente de su fin: el precio se actualiza en el producto de la renovación`
+			);
 
 		if (!cut || !item.end_date || cut > item.end_date) {
 			p.error(`${field}.item_id`, `"${item.product_name}" no tiene un próximo período antes de su fin (${item.end_date}): renuévalo primero`);
@@ -6479,6 +6600,11 @@ export function planPriceModelChange(ctx: ChangeContext, req: ContractChangeRequ
 						? 'Usa como fecha efectiva el período siguiente a la última corrección'
 						: 'Elige cantidad por consumo, o usa como fecha efectiva el período siguiente a la última corrección'
 				);
+			// "Actualizar el precio" de un producto por consumo: la cantidad escrita a mano de cada período se conserva y se tarifa con el
+			// precio nuevo (decisión de Domi 30-12). En los demás casos la línea a mano se reemplaza, con su aviso.
+			const manualKept = priceUpdate && spec && isMetered(spec) ? manualQuantities(ctx, item.id, cut) : new Map<string, number>();
+
+			if (priceUpdate) warnKeptOnUpdate(p, item.product_name ?? 'Producto', manualKept, recorded);
 			if (
 				ctx.invoices.some(
 					(invoice) =>
@@ -6488,7 +6614,8 @@ export function planPriceModelChange(ctx: ChangeContext, req: ContractChangeRequ
 								line.contract_item_id &&
 								cutIds.has(line.contract_item_id) &&
 								(line.billing_period_start ?? '') >= cut &&
-								line.quantity_source === 'manual'
+								line.quantity_source === 'manual' &&
+								!(line.contract_item_id === item.id && manualKept.has(line.billing_period_start ?? ''))
 						)
 				)
 			)
@@ -6568,7 +6695,7 @@ export function planPriceModelChange(ctx: ChangeContext, req: ContractChangeRequ
 				price_version: methodOnly ? null : item.price_id ? num(item.raw.price_version ?? 1) + 1 : 1,
 				supersedes_price_id: methodOnly ? null : (item.price_id ?? null),
 				renewal_base_unit_price: !methodOnly && Math.abs(monthlyNew - oldMonthly) >= 0.01 ? round6(oldMonthly / origQuantity) : null,
-				consumption: recorded,
+				consumption: withManualQuantities(recorded, manualKept),
 			};
 
 			if (methodOnly) {
@@ -6602,6 +6729,26 @@ export function planPriceModelChange(ctx: ChangeContext, req: ContractChangeRequ
 			}
 
 			p.insertItem(renewalRow);
+			if (successor) {
+				// La renovación ya creada pasa a renovar el tramo nuevo y su delta de precio se mide contra él: sin esto, el alza se contaría
+				// dos veces (al partir el tramo y otra vez al partir la renovación).
+				const successorMonthly = round2(itemMonthly(successor));
+				const inserted = p.itemsAfter.find((row) => row.id === key);
+				const next = p.itemsAfter.find((row) => row.id === successor.id);
+
+				p.ops.push({
+					kind: 'set_renewal_base',
+					item_id: successor.id,
+					renews_key: key,
+					renewal_base_unit_price: Math.abs(successorMonthly - monthlyNew) >= 0.01 && quantity > 0 ? round6(monthlyNew / quantity) : null,
+				});
+				if (inserted) inserted.renewed_by_item_id = successor.id;
+				if (next) next.renews_item_id = key;
+				p.warn(
+					'renewal_kept',
+					`"${item.product_name}" ya tiene su renovación desde el ${successor.start_date}: el precio nuevo rige hasta el ${item.end_date} y la renovación sigue con sus valores`
+				);
+			}
 			// El original y sus ajustes vivos terminan el día antes del corte (mismo mensual: valor = mensual × meses que quedan).
 			for (const row of [item, ...children]) {
 				const start = row.start_date ?? cut;
@@ -6676,13 +6823,30 @@ export function planPriceModelChange(ctx: ChangeContext, req: ContractChangeRequ
 				monthly_after: monthlyNew,
 				supersedes_price_id: item.price_id ?? null,
 				consumption_periods: recorded.map((entry) => entry.period_start),
+				...(priceUpdate ? { price_update: true, manual_periods: [...manualKept.keys()].sort(), renewal_item_id: successor?.id ?? null } : {}),
 			};
+			keptManual = { key, periods: manualKept };
 		}
 	}
 	if (engineItem) p.addGeneratedInvoices([engineItem], 'cycle');
-	p.closeHeaders(methodOnly ? 'Cambio de modo de cobro' : 'Cambio de modelo de precio');
+	if (keptManual) keepManualSource(p, keptManual.key, keptManual.periods);
+	p.closeHeaders(methodOnly ? 'Cambio de modo de cobro' : priceUpdate ? 'Actualización de precio' : 'Cambio de modelo de precio');
 	p.mrrDelta = round2(mrrDelta);
 	const type = Math.abs(mrrDelta) < 0.005 ? 'RENEWAL' : mrrDelta > 0 ? 'UPSELL' : 'DOWNSELL';
+	if (priceUpdate && !methodOnly)
+		return p.finish({
+			type,
+			subtype: 'price_update',
+			title: 'Actualización de precio',
+			description: item
+				? `Se actualizó el precio de "${item.product_name}" (${priceModelName(spec?.model, spec?.quantity_type)}) desde el ${String(
+						summary.cut ?? p.effective
+					)}${mrrDelta ? ` · MRR ${mrrDelta >= 0 ? '+' : ''}${money(mrrDelta)}` : ''}`
+				: 'Actualización de precio',
+			amount_delta: round2(mrrDelta),
+			items_affected: item ? [item.id] : [],
+			metadata: { price_model: summary },
+		});
 	if (methodOnly)
 		return p.finish({
 			type,
@@ -8707,10 +8871,26 @@ function planPriceModelCorrection(ctx: ChangeContext, req: ContractChangeRequest
 	const methodValid = requestedMethod === null || (BILLING_METHODS as readonly string[]).includes(requestedMethod);
 	const billingMethod = methodValid ? (requestedMethod ?? item?.billing_method ?? 'Anticipado') : (item?.billing_method ?? 'Anticipado');
 	const current = item ? priceSpecFromRow(item.raw) : null;
+	// "Actualizar el precio" desde el primer período del producto (`price_update`, F23): mismos pasos que la corrección, con el mismo
+	// modelo; también sobre un producto ya renovado, conserva las cantidades a mano y, si es un RENEWAL, su alza o baja queda en el devengo.
+	const priceUpdate = ref.price_update === true;
 	let valid = Boolean(spec) && methodValid;
+	let keptManual: Map<string, number> = new Map();
 
-	if (!spec) p.error(`${field}.price`, 'Indica el modelo de precio correcto');
+	if (!spec) p.error(`${field}.price`, priceUpdate ? 'Indica los valores nuevos del precio' : 'Indica el modelo de precio correcto');
 	if (!methodValid) p.error(`${field}.billing_method`, 'Modo de cobro inválido: Anticipado o Vencido');
+	if (priceUpdate && item) {
+		const mismatch = priceUpdateMismatch(item, current, spec);
+
+		if (mismatch) {
+			p.error(`${field}.price.model`, mismatch, PRICE_MODEL_CHANGE_CODES.update_changes_model);
+			valid = false;
+		}
+		if (requestedMethod !== null && methodValid && requestedMethod !== (item.billing_method ?? 'Anticipado')) {
+			p.error(`${field}.billing_method`, 'Actualizar el precio no cambia el modo de cobro: usa "Cambió cuándo se factura"');
+			valid = false;
+		}
+	}
 	for (const error of spec ? validatePriceSpec(spec) : []) {
 		p.error(`${field}.price.${error.field}`, error.message);
 		valid = false;
@@ -8735,10 +8915,32 @@ function planPriceModelCorrection(ctx: ChangeContext, req: ContractChangeRequest
 			billingMethod === (item.billing_method ?? 'Anticipado') &&
 			(ref.quantity === undefined || ref.quantity === null || num(ref.quantity) === num(item.quantity))
 		)
-			p.error(`${field}.price`, `"${item.product_name}" ya tiene ese modelo de precio`, PRICE_MODEL_CHANGE_CODES.same_model);
+			p.error(
+				`${field}.price`,
+				priceUpdate
+					? `"${item.product_name}" ya tiene esos valores: cambia al menos uno`
+					: `"${item.product_name}" ya tiene ese modelo de precio`,
+				PRICE_MODEL_CHANGE_CODES.same_model
+			);
 	}
-	if (item && spec && valid && item.is_recurring !== false && item.start_date && item.end_date && !p.errors.length && p.assertRemovable(item)) {
+	if (
+		item &&
+		spec &&
+		valid &&
+		item.is_recurring !== false &&
+		item.start_date &&
+		item.end_date &&
+		!p.errors.length &&
+		p.assertRemovable(item, priceUpdate)
+	) {
 		const start = item.start_date;
+		const successor = item.renewed_by_item_id ? (ctx.items.find((row) => row.id === item.renewed_by_item_id) ?? null) : null;
+
+		if (item.renewed_by_item_id && (!successor || successor.start_date !== addDays(item.end_date, 1)))
+			p.block(
+				'item_already_renewed',
+				`"${item.product_name}" ya fue renovado y su renovación no parte al día siguiente de su fin: el precio se actualiza en el producto de la renovación`
+			);
 		const ids = new Set([item.id]);
 		const ownLines = (invoice: ChangeInvoiceRow) => invoice.lines.filter((line) => line.contract_item_id === item.id);
 		const issued = ctx.invoices.filter((invoice) => isIssued(invoice) && ownLines(invoice).length > 0);
@@ -8755,14 +8957,20 @@ function planPriceModelCorrection(ctx: ChangeContext, req: ContractChangeRequest
 				`"${item.product_name}" ya tiene ${issued.length === 1 ? 'una factura emitida' : `${issued.length} facturas emitidas`} (${issued
 					.slice(0, 3)
 					.map(invoiceName)
-					.join(', ')}${issued.length > 3 ? '…' : ''}): el modelo solo se corrige desde el inicio cuando nada se ha emitido`,
-				'Usa "Cambiar el modelo de precio" desde el período siguiente a lo emitido; lo emitido se corrige con nota de crédito'
+					.join(', ')}${issued.length > 3 ? '…' : ''}): ${
+					priceUpdate ? 'el precio solo se actualiza desde el inicio' : 'el modelo solo se corrige desde el inicio'
+				} cuando nada se ha emitido`,
+				priceUpdate
+					? 'Elige el período siguiente a lo emitido; lo emitido se corrige con nota de crédito'
+					: 'Usa "Cambiar el modelo de precio" desde el período siguiente a lo emitido; lo emitido se corrige con nota de crédito'
 			);
 		if (adjustments.length)
 			p.block(
 				'item_with_adjustments',
 				`"${item.product_name}" tiene ${adjustments.length === 1 ? 'un ajuste vigente' : `${adjustments.length} ajustes vigentes`} (ampliación o reducción): no se reescribe desde el inicio`,
-				'Usa "Cambiar el modelo de precio": el modelo nuevo absorbe los ajustes desde su fecha'
+				priceUpdate
+					? 'Elige un período posterior al primero: el precio nuevo absorbe los ajustes desde su fecha'
+					: 'Usa "Cambiar el modelo de precio": el modelo nuevo absorbe los ajustes desde su fecha'
 			);
 		if (pending.some(isPartialBilled))
 			p.block(
@@ -8778,8 +8986,17 @@ function planPriceModelCorrection(ctx: ChangeContext, req: ContractChangeRequest
 				`"${item.product_name}" tiene consumos registrados (${recorded.map((entry) => entry.period_start).join(', ')}) y el modelo correcto es de cantidad fija`,
 				'Elige cantidad por consumo o quita primero los consumos registrados'
 			);
-		if (pending.some((invoice) => ownLines(invoice).some((line) => line.quantity_source === 'manual')))
-			p.warn('manual_edit_replaced', `Hay líneas de "${item.product_name}" editadas a mano: se reemplazan por las del modelo correcto`);
+		const hasManual = pending.some((invoice) => ownLines(invoice).some((line) => line.quantity_source === 'manual'));
+
+		keptManual = priceUpdate && isMetered(spec) ? manualQuantities(ctx, item.id, start) : new Map();
+		if (priceUpdate) warnKeptOnUpdate(p, item.product_name ?? 'Producto', keptManual, recorded);
+		if (hasManual && !keptManual.size)
+			p.warn(
+				'manual_edit_replaced',
+				priceUpdate
+					? `Hay líneas de "${item.product_name}" editadas a mano: vuelven a la cantidad acordada con el precio nuevo`
+					: `Hay líneas de "${item.product_name}" editadas a mano: se reemplazan por las del modelo correcto`
+			);
 		const quantity = ref.quantity !== undefined && ref.quantity !== null ? num(ref.quantity) : num(item.quantity);
 		const pct =
 			ref.discount_value !== undefined && ref.discount_value !== null
@@ -8861,6 +9078,31 @@ function planPriceModelCorrection(ctx: ChangeContext, req: ContractChangeRequest
 
 			Object.assign(after, set);
 			p.adjusted.push(previewOf(after));
+			if (priceUpdate && Math.abs(monthlyNew - oldMonthly) >= 0.01) {
+				// Un RENEWAL que parte con el precio nuevo: su alza o baja contra lo que renovó queda en el devengo del mes en que parte
+				// (`apply_renewal_price_split`). Si ya traía unitario base (se renovó con otro precio), ese base sigue valiendo.
+				const ownBase = item.raw.renewal_base_unit_price;
+				const renewed = item.renews_item_id ? ctx.items.find((row) => row.id === item.renews_item_id) : null;
+				const baseQuantity = num(renewed?.quantity ?? item.quantity) > 0 ? num(renewed?.quantity ?? item.quantity) : 1;
+
+				if (item.categoria === 'RENEWAL' && (ownBase === null || ownBase === undefined))
+					p.ops.push({ kind: 'set_renewal_base', item_id: item.id, renewal_base_unit_price: round6(oldMonthly / baseQuantity) });
+				// Su renovación ya creada mide su delta contra el valor nuevo: sin esto contaría el alza otra vez al partir.
+				if (successor) {
+					const successorMonthly = round2(itemMonthly(successor));
+
+					p.ops.push({
+						kind: 'set_renewal_base',
+						item_id: successor.id,
+						renewal_base_unit_price:
+							Math.abs(successorMonthly - monthlyNew) >= 0.01 && quantity > 0 ? round6(monthlyNew / quantity) : null,
+					});
+					p.warn(
+						'renewal_kept',
+						`"${item.product_name}" ya tiene su renovación desde el ${successor.start_date}: el precio nuevo rige hasta el ${item.end_date} y la renovación sigue con sus valores`
+					);
+				}
+			}
 			// Mismo ítem (su id como clave): el generador tarifa con el modelo nuevo y el consumo ya registrado de cada período.
 			engineItem = {
 				key: item.id,
@@ -8893,7 +9135,7 @@ function planPriceModelCorrection(ctx: ChangeContext, req: ContractChangeRequest
 				quote_item_id: null,
 				billing_anchor_day: validAnchorDay(item.billing_anchor_day),
 				price_spec: spec,
-				consumption: recorded,
+				consumption: withManualQuantities(recorded, keptManual),
 			};
 			p.touchRsm(start);
 			mrrDelta = p.toContract(round2(monthlyNew - oldMonthly), item.currency, start);
@@ -8901,7 +9143,8 @@ function planPriceModelCorrection(ctx: ChangeContext, req: ContractChangeRequest
 		summary = {
 			item_id: item.id,
 			from: start,
-			correction: true,
+			correction: !priceUpdate,
+			...(priceUpdate ? { price_update: true, manual_periods: [...keptManual.keys()].sort(), renewal_item_id: successor?.id ?? null } : {}),
 			model_before: current?.model ?? 'standard',
 			quantity_type_before: current?.quantity_type ?? 'fixed',
 			model_after: spec.model,
@@ -8916,9 +9159,29 @@ function planPriceModelCorrection(ctx: ChangeContext, req: ContractChangeRequest
 		};
 	}
 	if (engineItem) p.addGeneratedInvoices([engineItem], 'cycle');
-	p.closeHeaders('Corrección del modelo de precio');
+	if (engineItem && item) keepManualSource(p, item.id, keptManual);
+	p.closeHeaders(priceUpdate ? 'Actualización de precio' : 'Corrección del modelo de precio');
 	p.mrrDelta = round2(mrrDelta);
 	const describe = priceModelName;
+
+	if (priceUpdate) {
+		// Un RENEWAL que parte con otro precio registra su Expansión o Contracción; un producto nuevo entra con el valor actualizado.
+		const moves = item?.categoria === 'RENEWAL' && Math.abs(mrrDelta) >= 0.005;
+
+		return p.finish({
+			type: moves ? (mrrDelta > 0 ? 'UPSELL' : 'DOWNSELL') : 'ITEM_CORRECTED',
+			subtype: 'price_update',
+			title: 'Actualización de precio',
+			description: item
+				? `Se actualizó el precio de "${item.product_name}" (${describe(summary.model_after, summary.quantity_type_after)}) desde su inicio${
+						mrrDelta ? ` · MRR ${mrrDelta >= 0 ? '+' : ''}${money(mrrDelta)}` : ''
+					}`
+				: 'Actualización de precio',
+			amount_delta: round2(mrrDelta),
+			items_affected: item ? [item.id] : [],
+			metadata: { price_model: summary },
+		});
+	}
 
 	return p.finish({
 		type: 'ITEM_CORRECTED',

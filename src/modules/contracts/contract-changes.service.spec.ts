@@ -587,6 +587,59 @@ describe('ContractChangesService.apply (POST /contracts/:id/changes)', () => {
 		expect(firstIndex(sql, 'DELETE FROM invoice_items')).toBeLessThan(firstIndex(sql, 'INSERT INTO invoice_items'));
 	});
 
+	it('price_model_change con price_update en un producto ya renovado: el tramo nuevo queda entre el producto y su renovación', async () => {
+		const NEXT = '99999999-9999-4999-8999-999999999999';
+		const priced = { price_id: 'price-1', price_version: 1, price_model: 'standard', price_quantity_type: 'fixed', price_unit_amount: '100' };
+		const { service, runner } = build((sql) => {
+			if (sql.includes('INSERT INTO prices')) return [{ id: 'price-2' }];
+			if (sql.includes('FROM contract_items ci') && sql.includes('LEFT JOIN prices'))
+				return [
+					{ ...itemDbRows[0], ...priced, renewed_by_item_id: NEXT },
+					itemDbRows[1],
+					{
+						...itemDbRows[0],
+						...priced,
+						id: NEXT,
+						categoria: 'RENEWAL',
+						start_date: '2027-01-01',
+						end_date: '2027-12-31',
+						booking_date: '2026-12-01',
+						renews_item_id: LICENCIA,
+					},
+				];
+
+			return undefined;
+		});
+
+		await service.apply(
+			CONTRACT_ID,
+			request(
+				{
+					type: 'price_model_change',
+					items: [{ item_id: LICENCIA, price_update: true, price: { model: 'standard', quantity_type: 'fixed', unit_amount: 120 } }],
+				} as never,
+				{ effective_date: '2026-11-01', reason: 'Reajuste' }
+			),
+			HOLDING,
+			'auth-1',
+			undefined,
+			today
+		);
+		const sql = sqlOf(runner.query);
+
+		// El producto original termina el 31-10 y apunta al tramo nuevo; el tramo nuevo, a la renovación que ya existía; y esta, de vuelta al tramo.
+		const links = calls(runner.query, 'UPDATE contract_items SET renewed_by_item_id').map(([, params]) => (params as unknown[]).slice(0, 4));
+
+		expect(links).toEqual([
+			[LICENCIA, HOLDING, 'item-new-1', '2026-10-31'],
+			['item-new-1', HOLDING, NEXT],
+		]);
+		// La renovación de 2027 (100 c/u) mide su delta contra el tramo nuevo (120 c/u): base 120, no la del producto original.
+		expect(calls(runner.query, 'SET renews_item_id = $3, renewal_base_unit_price = $4')[0][1]).toEqual([NEXT, HOLDING, 'item-new-1', 120]);
+		// La operación corre después de crear el tramo (necesita su id real).
+		expect(firstIndex(sql, 'INSERT INTO contract_items')).toBeLessThan(firstIndex(sql, 'SET renews_item_id = $3'));
+	});
+
 	it('item_update con price (corregir el modelo mal cargado): mismo ítem con su precio v1, sin ítem nuevo, y sus Por Emitir reciben las líneas nuevas sin cancelarse', async () => {
 		const price = {
 			model: 'graduated',
