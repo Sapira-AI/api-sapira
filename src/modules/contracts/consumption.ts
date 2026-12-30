@@ -9,7 +9,15 @@ import { BadRequestException, ConflictException } from '@nestjs/common';
 
 import { fixedFxAmounts, round2 } from './billing-engine';
 import { isCreditNote, PENDING_STATUS } from './contract-360';
-import { type PricedLine, type PricedSubline, priceLine, type PriceLineOptions, type PriceSpec } from './pricing-engine';
+import {
+	plainLineAmounts,
+	plainQuantityOf,
+	type PricedLine,
+	type PricedSubline,
+	priceLine,
+	type PriceLineOptions,
+	type PriceSpec,
+} from './pricing-engine';
 /** Estados que dejan a la factura fuera de juego para el consumo (una anulada no bloquea: la Por Emitir de reemplazo se recalcula). */
 export const VOID_STATUSES = new Set(['Cancelada', 'Anulada']);
 /**
@@ -456,12 +464,34 @@ const round6 = (value: number): number => Math.round(value * 1e6) / 1e6 || 0;
  * `fixedFxAmounts`. `tax` explícito cuando el IVA ya se repartió entre filas (`per_tier`, `distributeTax`).
  */
 export function lineAmounts(
-	priced: Pick<PricedLine, 'quantity' | 'effective_unit_price' | 'subtotal'>,
+	priced: Pick<PricedLine, 'quantity' | 'effective_unit_price' | 'subtotal'> & { breakdown?: PricedLine['breakdown'] },
 	taxRate: number,
 	fx: number | null,
 	tax = round2((priced.subtotal * taxRate) / 100)
 ): LineAmounts {
 	const total = round2(priced.subtotal + tax);
+	// Por unidad simple en otra moneda (F29): cantidad × unitario convertido, como lo calcula el ERP; el IVA sobre ese neto.
+	const plainQuantity =
+		fx !== null && fx !== 1
+			? plainQuantityOf({ quantity: priced.quantity, unit_price: priced.effective_unit_price, breakdown: priced.breakdown })
+			: null;
+
+	if (plainQuantity !== null && fx !== null) {
+		const plain = plainLineAmounts(plainQuantity, priced.effective_unit_price, fx);
+		const plainTax = round2((plain.subtotal * taxRate) / 100);
+
+		return {
+			quantity: priced.quantity,
+			unit_price_contract_currency: priced.effective_unit_price,
+			unit_price_invoice_currency: plain.unit_price,
+			subtotal_contract_currency: priced.subtotal,
+			subtotal_invoice_currency: plain.subtotal,
+			tax_amount_contract_currency: tax,
+			tax_amount_invoice_currency: plainTax,
+			total_contract_currency: total,
+			total_invoice_currency: round2(plain.subtotal + plainTax),
+		};
+	}
 
 	return {
 		quantity: priced.quantity,

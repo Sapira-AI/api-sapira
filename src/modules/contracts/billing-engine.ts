@@ -60,6 +60,8 @@ import {
 	distributeTax,
 	isMetered,
 	isStandardFixed,
+	plainLineAmounts,
+	plainQuantityOf,
 	type PricedLine,
 	priceLine,
 	type PriceSpec,
@@ -734,16 +736,34 @@ export function findFixedRate(rates: FxPeriodRate[] | null | undefined, from: st
  * líneas = cada monto en moneda de contrato × fx (unitario a 6 decimales; subtotal, IVA y total a 2, como sus columnas).
  */
 export function fixedFxAmounts(invoice: Pick<PreviewInvoice, 'subtotal' | 'tax_rate' | 'lines'>, fx: number) {
+	// Por unidad simple (F29): cantidad × unitario convertido, como lo calcula el ERP; su diferencia con el neto convertido va al encabezado.
+	let plainDelta = 0;
+	const lines = invoice.lines.map((line) => {
+		const plainQuantity =
+			fx === 1 ? null : plainQuantityOf({ quantity: line.quantity, unit_price: line.unit_price, breakdown: line.pricing?.breakdown });
+
+		if (plainQuantity === null) {
+			return {
+				unit_price: round6(line.unit_price * fx),
+				subtotal: round2(line.subtotal * fx),
+				tax_amount: round2(line.tax_amount * fx),
+				total: round2(line.total * fx),
+			};
+		}
+		const plain = plainLineAmounts(plainQuantity, line.unit_price, fx);
+		const tax = round2((plain.subtotal * invoice.tax_rate) / 100);
+
+		plainDelta += plain.subtotal - line.subtotal * fx;
+
+		return { unit_price: plain.unit_price, subtotal: plain.subtotal, tax_amount: tax, total: round2(plain.subtotal + tax) };
+	});
+	const net = invoice.subtotal * fx + plainDelta;
+
 	return {
-		amount: round6(invoice.subtotal * fx),
-		vat: round2((invoice.subtotal * fx * invoice.tax_rate) / 100),
-		total: round2(invoice.subtotal * fx * (1 + invoice.tax_rate / 100)),
-		lines: invoice.lines.map((line) => ({
-			unit_price: round6(line.unit_price * fx),
-			subtotal: round2(line.subtotal * fx),
-			tax_amount: round2(line.tax_amount * fx),
-			total: round2(line.total * fx),
-		})),
+		amount: round6(net),
+		vat: round2((net * invoice.tax_rate) / 100),
+		total: round2(net * (1 + invoice.tax_rate / 100)),
+		lines,
 	};
 }
 
@@ -1033,14 +1053,24 @@ export function valuateMulticurrencyLines(
 
 		return rate;
 	});
-	const subtotals = lines.map((line, index) => (fxOf[index] === null ? null : round2(line.subtotal * fxOf[index]!)));
+	// Por unidad simple (F29): cantidad × unitario convertido, como lo calcula el ERP; ya tiene su neto y queda fuera del residuo.
+	const plain = lines.map((line, index) => {
+		const fx = fxOf[index];
+		const quantity =
+			fx === null || fx === 1
+				? null
+				: plainQuantityOf({ quantity: line.quantity, unit_price: line.unit_price, breakdown: line.pricing?.breakdown });
+
+		return quantity === null ? null : plainLineAmounts(quantity, line.unit_price, fx!);
+	});
+	const subtotals = lines.map((line, index) => (fxOf[index] === null ? null : (plain[index]?.subtotal ?? round2(line.subtotal * fxOf[index]!))));
 	// Residuo por par y tasa: Σ líneas redondeadas = Σ en moneda del ítem × tasa (a 2 decimales), en la línea mayor del grupo.
 	const groups = new Map<string, number[]>();
 
 	lines.forEach((line, index) => {
 		const fx = fxOf[index];
 
-		if (fx === null || fx === 1) return;
+		if (fx === null || fx === 1 || plain[index]) return;
 		const key = `${upperCode(line.currency)}|${fx}`;
 
 		groups.set(key, [...(groups.get(key) ?? []), index]);

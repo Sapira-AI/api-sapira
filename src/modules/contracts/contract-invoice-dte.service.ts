@@ -83,6 +83,8 @@ interface DteLineRow {
 	subtotal_invoice_currency: number | null;
 	tax_amount_invoice_currency: number | null;
 	total_invoice_currency: number | null;
+	/** Desglose del motor de precios: reconoce la línea Por unidad simple al valorizar (F29). */
+	pricing_breakdown?: unknown;
 	created_at: string | null;
 }
 
@@ -968,7 +970,7 @@ export class ContractInvoiceDteService {
 		const rows = (await db.query(
 			`SELECT ii.id, ii.description, ii.quantity, ii.unit_of_measure, ii.unit_price_contract_currency, ii.subtotal_contract_currency,
 				ii.tax_amount_contract_currency, ii.total_contract_currency, ii.unit_price_invoice_currency, ii.subtotal_invoice_currency,
-				ii.tax_amount_invoice_currency, ii.total_invoice_currency, ii.created_at, ii.visible_line_id
+				ii.tax_amount_invoice_currency, ii.total_invoice_currency, ii.created_at, ii.visible_line_id, ii.pricing_breakdown
 			FROM invoice_items ii WHERE ii.invoice_id = $1 AND ii.holding_id = $2
 			ORDER BY ii.created_at, ii.id`,
 			[invoiceId, holdingId]
@@ -990,6 +992,7 @@ export class ContractInvoiceDteService {
 			tax_amount_invoice_currency: toNullableNumber(row.tax_amount_invoice_currency),
 			total_invoice_currency: toNullableNumber(row.total_invoice_currency),
 			created_at: toText(row.created_at),
+			...(Array.isArray(row.pricing_breakdown) ? { pricing_breakdown: row.pricing_breakdown } : {}),
 		}));
 	}
 

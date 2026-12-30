@@ -205,6 +205,11 @@ sin redondear)`; el **residuo va a la última sublínea de tramo** (misma regla 
 -   `invoice_items.quantity` = cantidad del período (consumo, no la tarifada); `unit_price` = `round6(subtotal / quantity)`
     (0 si la cantidad es 0); `subtotal` y `pricing_breakdown` con las sublíneas `{kind: free|tier|package|seat|discount|minimum|cap,
 tier_index?, from?, to?, quantity, unit_amount?, flat_amount?, amount, label}`. IVA y total como hoy (`round2`).
+-   **Línea Por unidad simple (30-12, `docs/cambios/actualizar-el-precio-30-12.md` §2)**: si el desglose es una sola sublínea de cargo con
+    unitario, sin cargo fijo, y su monto es cantidad × unitario (`plainUnitOf`: sin gratis, descuento, mínimo ni tope), `unit_price` es el
+    unitario del precio o el informado para el período, no `subtotal / quantity`. En una moneda distinta de la del contrato, unitario =
+    `round6(unitario × tasa)` y neto = `round2(cantidad × ese unitario)` (`plainLineAmounts`), que es la multiplicación que hace el ERP
+    con la cantidad y el unitario que recibe. Caso CTR-2026-106: 7,77 × 1,1 UF quedaba en 8,55 UF y unitario 1,100386, $125 de más en pesos.
 -   Cómo se muestra en el DTE (una línea con anexo o una línea por tramo) se decide en el mapa de Facturación (pregunta 2).
 
 ### 3.7 Cantidad del período

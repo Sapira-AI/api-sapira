@@ -4,6 +4,7 @@ import type { FieldError } from '@/core/utils/validation-errors';
 
 import { findFixedRate, type FxPeriodRate, round2 } from './billing-engine';
 import { PER_INVOICE_FX_SOURCES } from './fx-rate-sources';
+import { plainLineAmounts, plainQuantityOf } from './pricing-engine';
 
 /**
  * Multimoneda en el contrato (`docs/v2-rediseno/spec-multimoneda-contrato.md`): códigos estables y conversiones puras que comparten el alta
@@ -102,6 +103,11 @@ export interface PairLine {
 	tax_amount: number;
 	/** Inicio del período de la línea (para elegir la tasa del par). */
 	period_start: string;
+	/**
+	 * Cantidad de la línea cuando es Por unidad simple (`plainQuantityOf`, F29): al convertir vale cantidad × unitario convertido, como lo
+	 * calcula el ERP, y no entra al reparto del residuo. Sin ella (o null) la línea convierte su neto como siempre.
+	 */
+	plain_quantity?: number | null;
 }
 
 export interface PairLineAmounts {
@@ -140,13 +146,21 @@ export function valuateLinesByPair(
 ): PairValuation {
 	const target = upperCode(invoiceCurrency);
 	const fxOf = lines.map((line) => (upperCode(line.currency) === target ? 1 : rateOf(line)));
+	const isPlain = (line: PairLine) => line.plain_quantity !== null && line.plain_quantity !== undefined && line.plain_quantity > 0;
 	const subtotals = lines.map((line, index) =>
-		fxOf[index] === null ? null : fxOf[index] === 1 ? line.subtotal : round2(line.subtotal * fxOf[index]!)
+		fxOf[index] === null
+			? null
+			: fxOf[index] === 1
+				? line.subtotal
+				: isPlain(line)
+					? plainLineAmounts(line.plain_quantity!, line.unit_price, fxOf[index]!).subtotal
+					: round2(line.subtotal * fxOf[index]!)
 	);
 	const groups = new Map<string, number[]>();
 
 	lines.forEach((line, index) => {
-		if (fxOf[index] === null || fxOf[index] === 1) return;
+		// La Por unidad simple ya tiene su neto exacto (cantidad × unitario convertido): no recibe ni aporta residuo.
+		if (fxOf[index] === null || fxOf[index] === 1 || isPlain(line)) return;
 		const key = `${upperCode(line.currency)}|${fxOf[index]}`;
 
 		groups.set(key, [...(groups.get(key) ?? []), index]);
@@ -286,6 +300,9 @@ export interface RevalueLine {
 	subtotal: number;
 	tax_amount: number;
 	period_start: string | null;
+	/** Cantidad y desglose del motor de precios (opcionales): con ellos la línea Por unidad simple vale cantidad × unitario convertido (F29). */
+	quantity?: number | null;
+	pricing_breakdown?: unknown;
 }
 
 export interface RevaluedLine extends PairLineAmounts {
@@ -368,6 +385,7 @@ export function revalueByPair(
 			subtotal: line.subtotal,
 			tax_amount: line.tax_amount,
 			period_start: (line.period_start ?? invoice.fallback_date).slice(0, 10),
+			plain_quantity: plainQuantityOf({ quantity: line.quantity, unit_price: line.unit_price, breakdown: line.pricing_breakdown }),
 		})),
 		target,
 		rateOf,
@@ -396,4 +414,61 @@ export function revalueByPair(
 	);
 
 	return { lines: revalued, header, pairs: valuation.pairs };
+}
+
+// ------------------------------------------------------------------ factura de una sola moneda con una tasa (envío al ERP)
+
+/**
+ * Montos en moneda de factura de una factura de una sola moneda que convierte con una tasa (rama de siempre): cada monto en moneda de
+ * contrato × tasa. Excepción, F29 (soporte 28-12, CTR-2026-106): la línea **Por unidad simple** vale cantidad × unitario convertido,
+ * que es la multiplicación que hace el ERP con la cantidad y el unitario que recibe, y no su neto ya redondeado × tasa (en UF una
+ * centésima son unos $416: 7,77 × 1,1 UF daba 356.144,95 en vez de 356.019,99). Su IVA guarda la proporción del de la línea y el
+ * encabezado se mueve en la misma diferencia; sin líneas de ese tipo los números son los de siempre.
+ */
+export function singleRateAmounts(
+	amountContract: unknown,
+	items: Array<{
+		quantity?: unknown;
+		unit_price_contract_currency?: unknown;
+		subtotal_contract_currency?: unknown;
+		tax_amount_contract_currency?: unknown;
+		total_contract_currency?: unknown;
+		pricing_breakdown?: unknown;
+	}>,
+	rate: number
+): {
+	amount: number;
+	vat: number;
+	total: number;
+	lines: Array<{ unit_price: number; subtotal: number; tax: number | null; total: number }>;
+} {
+	let subtotalDelta = 0;
+	let taxDelta = 0;
+	const lines = items.map((item) => {
+		const unit = Number(item.unit_price_contract_currency);
+		const subtotal = Number(item.subtotal_contract_currency);
+		const tax = item.tax_amount_contract_currency ? Number(item.tax_amount_contract_currency) : null;
+		const plainQuantity = plainQuantityOf({ quantity: item.quantity, unit_price: unit, breakdown: item.pricing_breakdown });
+
+		if (plainQuantity === null || !(subtotal > 0)) {
+			return {
+				unit_price: unit * rate,
+				subtotal: subtotal * rate,
+				tax: tax === null ? null : tax * rate,
+				total: Number(item.total_contract_currency) * rate,
+			};
+		}
+		const plain = plainLineAmounts(plainQuantity, unit, rate);
+		const plainTax = tax === null ? null : Math.round(((plain.subtotal * tax) / subtotal) * 100) / 100;
+
+		subtotalDelta += plain.subtotal - subtotal * rate;
+		taxDelta += (plainTax ?? 0) - (tax ?? 0) * rate;
+
+		return { unit_price: plain.unit_price, subtotal: plain.subtotal, tax: plainTax, total: plain.subtotal + (plainTax ?? 0) };
+	});
+	const amount = Number(amountContract) * rate + subtotalDelta;
+	const vat = items.reduce((sum, item) => sum + Number(item.tax_amount_contract_currency || 0) * rate, 0) + taxDelta;
+	const total = items.length > 0 ? lines.reduce((sum, line) => sum + line.total, 0) : amount + vat;
+
+	return { amount, vat, total, lines };
 }

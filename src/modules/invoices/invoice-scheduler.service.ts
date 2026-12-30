@@ -15,7 +15,8 @@ import { Invoice } from '@/databases/postgresql/entities/facturacion/invoice.ent
 import { OdooProductMapping } from '@/databases/postgresql/entities/integraciones/odoo/odoo-product-mapping.entity';
 import { NEEDS_REFERENCE_CODE, referenceRequirement } from '@/modules/contracts/contract-360';
 import { isPerInvoiceFxSource, keepsRateAtIssue, SPOT_FX_SOURCE } from '@/modules/contracts/fx-rate-sources';
-import { pairKey, type PairLine, upperCode, valuateLinesByPair } from '@/modules/contracts/multicurrency';
+import { pairKey, type PairLine, singleRateAmounts, upperCode, valuateLinesByPair } from '@/modules/contracts/multicurrency';
+import { plainQuantityOf } from '@/modules/contracts/pricing-engine';
 import { INVOICE_ODOO_FAILURE_NOTIFICATION_TYPE, NotificationsService } from '@/modules/notifications/notifications.service';
 
 import { ExchangeRatesService } from '../banco-central/services/exchange-rates.service';
@@ -1581,26 +1582,23 @@ export class InvoiceSchedulerService {
 			const isFallback = exchangeRateResult.is_fallback;
 
 			const invoiceItems = invoice.items || [];
-			const amountInvoiceCurrency = Number(invoice.amount_contract_currency) * exchangeRate;
-			const vatInvoiceCurrency = invoiceItems.reduce((sum, item) => sum + Number(item.tax_amount_contract_currency || 0) * exchangeRate, 0);
-			const totalInvoiceCurrency =
-				invoiceItems.length > 0
-					? invoiceItems.reduce((sum, item) => sum + Number(item.total_contract_currency || 0) * exchangeRate, 0)
-					: amountInvoiceCurrency + vatInvoiceCurrency;
+			const valued = singleRateAmounts(invoice.amount_contract_currency, invoiceItems, exchangeRate);
 
 			await this.invoiceRepository.update(invoice.id, {
-				amount_invoice_currency: amountInvoiceCurrency,
-				vat: vatInvoiceCurrency,
-				total_invoice_currency: totalInvoiceCurrency,
+				amount_invoice_currency: valued.amount,
+				vat: valued.vat,
+				total_invoice_currency: valued.total,
 				fx_contract_to_invoice: exchangeRate,
 			});
 
-			for (const item of invoiceItems) {
+			for (const [index, item] of invoiceItems.entries()) {
+				const line = valued.lines[index];
+
 				await this.invoiceItemRepository.update(item.id, {
-					unit_price_invoice_currency: Number(item.unit_price_contract_currency) * exchangeRate,
-					subtotal_invoice_currency: Number(item.subtotal_contract_currency) * exchangeRate,
-					tax_amount_invoice_currency: item.tax_amount_contract_currency ? Number(item.tax_amount_contract_currency) * exchangeRate : null,
-					total_invoice_currency: Number(item.total_contract_currency) * exchangeRate,
+					unit_price_invoice_currency: line.unit_price,
+					subtotal_invoice_currency: line.subtotal,
+					tax_amount_invoice_currency: line.tax,
+					total_invoice_currency: line.total,
 					fx_contract_to_invoice: exchangeRate,
 				});
 			}
@@ -1627,7 +1625,7 @@ export class InvoiceSchedulerService {
 			this.logger.log(
 				`✓ Montos calculados para factura ${invoice.invoice_number}: ` +
 					`${invoice.contract_currency} ${invoice.amount_contract_currency} → ` +
-					`${invoice.invoice_currency} ${amountInvoiceCurrency.toFixed(2)} (FX: ${exchangeRate})`
+					`${invoice.invoice_currency} ${valued.amount.toFixed(2)} (FX: ${exchangeRate})`
 			);
 
 			return {
@@ -1786,6 +1784,11 @@ export class InvoiceSchedulerService {
 					subtotal: Number(item.subtotal_contract_currency || 0),
 					tax_amount: Number(item.tax_amount_contract_currency || 0),
 					period_start: '',
+					plain_quantity: plainQuantityOf({
+						quantity: item.quantity,
+						unit_price: item.unit_price_contract_currency,
+						breakdown: item.pricing_breakdown,
+					}),
 				})
 			),
 			target,

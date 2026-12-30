@@ -55,7 +55,7 @@ import { ContractsService } from './contracts.service';
 import { parseStoredTemplate } from './invoice-description';
 import { type ContractConversion, itemRate, multicurrencyHeader, upperCode } from './multicurrency';
 import { PRICE_COLUMNS, priceSpecFromRow } from './price-rows';
-import { DEFAULT_INVOICE_LINE_MODE, type PricedSubline } from './pricing-engine';
+import { DEFAULT_INVOICE_LINE_MODE, plainInvoiceLine, type PricedSubline } from './pricing-engine';
 import { loadScheduledChanges } from './scheduled-change-rows';
 import { DESCRIPTION_LIMITS_SQL, descriptionMaxCharsOfRow } from './tax-document-types';
 
@@ -1043,6 +1043,17 @@ export class ContractChangesService {
 					const fx = multicurrency ? (lineOf(op.invoice_id, op.line_id)?.fx ?? null) : (byInvoice.get(op.invoice_id)?.fx ?? null);
 					const values = op.values;
 					const inInvoice = (value: number) => (fx === null ? null : round2(value * fx));
+					// Por unidad simple (F29): cantidad × unitario convertido, como lo calcula el ERP (el desglose nuevo o, si no cambia, el guardado).
+					const plain = plainInvoiceLine(
+						{
+							quantity: values.quantity,
+							unit_price: values.unit_price,
+							subtotal: values.subtotal,
+							tax_amount: values.tax_amount,
+							breakdown: values.pricing_breakdown ?? lineOf(op.invoice_id, op.line_id)?.pricing_breakdown ?? null,
+						},
+						fx
+					);
 
 					await runner.query(
 						`UPDATE invoice_items SET quantity = $3, unit_price_contract_currency = $4, unit_price_invoice_currency = $5, discount_pct = $6,
@@ -1061,14 +1072,14 @@ export class ContractChangesService {
 							op.invoice_id,
 							values.quantity,
 							values.unit_price,
-							fx === null ? null : round6(values.unit_price * fx),
+							plain ? plain.unit_price : fx === null ? null : round6(values.unit_price * fx),
 							values.discount_pct,
 							values.subtotal,
-							inInvoice(values.subtotal),
+							plain ? plain.subtotal : inInvoice(values.subtotal),
 							values.tax_amount,
-							inInvoice(values.tax_amount),
+							plain ? plain.tax_amount : inInvoice(values.tax_amount),
 							values.total,
-							inInvoice(values.total),
+							plain ? plain.total : inInvoice(values.total),
 							values.billing_period_end ?? null,
 							values.description_suffix ?? '',
 							holdingId,

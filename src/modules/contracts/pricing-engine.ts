@@ -430,12 +430,12 @@ export function priceLine(price: PriceSpec, quantity: number, discountPct: numbe
 
 	const priced = finish(sublines, qty, billable, warnings, options.quantity_source);
 
-	// Unitario del período informado sin gratis, descuento, mínimo ni tope: la línea muestra el unitario que se escribió (20,1412), no el
-	// que resulta de dividir el subtotal redondeado por la cantidad (20,141193). El subtotal no cambia.
-	if (price.model === 'standard' && present(options.unit_price) && sublines.length === 1 && sublines[0].kind === 'tier')
-		return { ...priced, effective_unit_price: round6(num(options.unit_price)) };
+	// Por unidad simple (sin gratis, descuento, mínimo ni tope): la línea muestra el unitario del precio, o el informado en el consumo del
+	// período (20,1412), no el que resulta de dividir el subtotal redondeado por la cantidad (20,141193; 8,55 / 7,77 = 1,100386 en
+	// CTR-2026-106, F29). El subtotal no cambia; en otra moneda la línea vale cantidad × unitario convertido (`plainUnitOf`).
+	const plain = price.model === 'standard' ? plainUnitOf(priced.breakdown) : null;
 
-	return priced;
+	return plain === null ? priced : { ...priced, effective_unit_price: plain };
 }
 
 const formatPct = (pct: number) => String(round6(pct)).replace('.', ',');
@@ -456,6 +456,67 @@ function flatOnlySubline(tier: PriceTier | undefined, index: number, push: (subl
 		amount: flat,
 		label: `Tramo ${index + 1} (${tierLabel(tier)}) - cargo fijo`,
 	});
+}
+
+/**
+ * Unitario de una línea **Por unidad simple**, o null si no lo es: su desglose es una sola sublínea de cargo con unitario, sin cargo fijo,
+ * cuyo monto es cantidad × unitario (ni prorrateada ni con residuo de otra sublínea). Sin gratis, descuento, mínimo ni tope, que serían
+ * otras sublíneas. Esa línea se lee "cantidad × unitario": muestra el unitario del precio y, en una moneda distinta de la del contrato,
+ * vale cantidad × unitario convertido, que es como la calcula el ERP (recibe cantidad y unitario y multiplica él). Soporte 28-12,
+ * CTR-2026-106: 7,77 × 1,1 UF se guardaba 8,55 UF y unitario 1,100386, $125 de más en pesos.
+ */
+export function plainUnitOf(breakdown: unknown): number | null {
+	if (!Array.isArray(breakdown) || breakdown.length !== 1) return null;
+	const subline = breakdown[0] as Partial<PricedSubline> | null;
+
+	if (!subline || subline.kind !== 'tier' || subline.tier_index !== undefined || num(subline.flat_amount) !== 0) return null;
+	if (typeof subline.unit_amount !== 'number' || !Number.isFinite(subline.unit_amount)) return null;
+	const quantity = num(subline.quantity);
+
+	if (!(quantity > 0) || Math.abs(round2(quantity * subline.unit_amount) - round2(num(subline.amount))) > 0.005) return null;
+
+	return round6(subline.unit_amount);
+}
+
+/**
+ * Montos de una línea Por unidad simple en una moneda distinta de la suya: unitario = unitario × tasa (6 decimales) y neto = cantidad ×
+ * ese unitario, que es la multiplicación que hace el ERP. No se convierte el neto ya redondeado en la moneda del contrato: en UF una
+ * centésima son unos $416 (CTR-2026-106: 8,55 UF × 41.654,38 = 356.144,95 contra 7,77 × 45.819,818 = 356.019,99).
+ */
+export function plainLineAmounts(quantity: number, unit: number, fx: number): { unit_price: number; subtotal: number } {
+	const unitPrice = round6(unit * fx);
+
+	return { unit_price: unitPrice, subtotal: round2(quantity * unitPrice) };
+}
+
+/** Cantidad de una línea si es Por unidad simple y su unitario es el del desglose (`plainUnitOf`); null si no. */
+export function plainQuantityOf(line: { quantity: unknown; unit_price: unknown; breakdown: unknown }): number | null {
+	const unit = plainUnitOf(line.breakdown);
+	const quantity = num(line.quantity);
+
+	if (unit === null || !(quantity > 0) || Math.abs(unit - num(line.unit_price)) > 0.0000005) return null;
+	const subline = (line.breakdown as PricedSubline[])[0];
+
+	return Math.abs(num(subline.quantity) - quantity) < 0.00005 ? quantity : null;
+}
+
+/**
+ * Montos en otra moneda de una línea **guardada** si es Por unidad simple; null si no lo es, no hay tasa o la tasa es 1 (la línea convierte
+ * su neto como siempre). El IVA guarda la proporción del de la línea (exenta sigue exenta; el repartido entre filas sigue repartido).
+ */
+export function plainInvoiceLine(
+	line: { quantity: unknown; unit_price: unknown; subtotal: unknown; tax_amount: unknown; breakdown: unknown },
+	fx: number | null | undefined
+): { unit_price: number; subtotal: number; tax_amount: number; total: number } | null {
+	if (fx === null || fx === undefined || fx === 1 || !(fx > 0)) return null;
+	const quantity = plainQuantityOf(line);
+	const subtotal = num(line.subtotal);
+
+	if (quantity === null || !(subtotal > 0)) return null;
+	const plain = plainLineAmounts(quantity, num(line.unit_price), fx);
+	const tax = round2((plain.subtotal * num(line.tax_amount)) / subtotal);
+
+	return { unit_price: plain.unit_price, subtotal: plain.subtotal, tax_amount: tax, total: round2(plain.subtotal + tax) };
 }
 
 /** Redondeo §3.6: subtotal = round2(Σ sin redondear); sublíneas a 2 decimales y el residuo en la última sublínea de tramo. */
@@ -601,6 +662,12 @@ export interface InvoiceLinePart {
 const CHARGE_KINDS = new Set<BreakdownKind>(['tier', 'package', 'seat']);
 
 /**
+ * Unitario de una fila `per_tier`: el del precio cuando la fila es una Por unidad simple (`plainUnitOf`, F29); si no, monto ÷ cantidad
+ * como siempre (las filas de tramos no cambian).
+ */
+const rowUnit = (subline: PricedSubline, quantity: number): number => plainUnitOf([subline]) ?? round6(subline.amount / quantity);
+
+/**
  * Filas de factura de una línea tarifada en modo `per_tier` (§3.8): una por sublínea de tramo/paquete/asiento (cantidad = unidades
  * de la sublínea, unitario = monto / unidades, con el cargo fijo incluido) y una por ajuste (descuento, mínimo, tope, ya
  * facturado) con cantidad 1 y unitario = monto (negativo o positivo). Las gratis no generan fila (van en la glosa de la
@@ -644,7 +711,7 @@ export function splitInvoiceLines(priced: PricedLine): InvoiceLinePart[] {
 			index,
 			count,
 			quantity,
-			unit_price: round6(subline.amount / quantity),
+			unit_price: rowUnit(subline, quantity),
 			subtotal: subline.amount,
 			label: subline.label,
 			breakdown: decorate(own, index),
