@@ -18,11 +18,11 @@ import {
 	validAnchorDay,
 } from './billing-engine';
 import { todayFor } from './business-date';
-import { cleanPaymentTerms, DRAFT_STATUS, METERED_ADVANCE_MESSAGE, resolveUserId } from './contract-drafts.service';
+import { cleanPaymentTerms, DRAFT_STATUS, resolveUserId } from './contract-drafts.service';
 import { UF_CURRENCY } from './dtos/create-contract.dto';
 import { parseStoredTemplate } from './invoice-description';
 import { PRICE_COLUMNS, priceSpecFromRow } from './price-rows';
-import { type ConsumptionInput, isMetered } from './pricing-engine';
+import { type ConsumptionInput } from './pricing-engine';
 import { DESCRIPTION_LIMITS_SQL, descriptionMaxCharsOfRow, documentTypeLabel } from './tax-document-types';
 
 type Row = Record<string, unknown>;
@@ -517,18 +517,6 @@ export class ContractActivationService {
 		const multicurrency = contract.requires_multicurrency_billing === true;
 
 		if (contract.currency_mismatch === true && !multicurrency) block('currency_mismatch', 'Hay ítems en una moneda distinta a la del contrato');
-		// Pricing v2 §3.7: un ítem por consumo se factura Vencido (salvo seat). El alta ya lo rechaza; acá cubre borradores tocados por fuera.
-		const meteredAdvance = items.filter((item) => {
-			const price = priceSpecFromRow(item);
-
-			return isMetered(price) && price?.model !== 'seat' && toText(item.billing_method) === 'Anticipado';
-		}).length;
-
-		if (meteredAdvance > 0)
-			block(
-				'metered_advance',
-				`${meteredAdvance} ${meteredAdvance === 1 ? 'ítem por consumo está' : 'ítems por consumo están'} Anticipado. ${METERED_ADVANCE_MESSAGE}`
-			);
 		const archivedPrices = items.filter((item) => item.price_id && toText(item.price_status) === 'archived').length;
 
 		if (archivedPrices > 0)

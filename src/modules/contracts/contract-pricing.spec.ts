@@ -11,7 +11,7 @@ import { fieldErrorsOf, flattenValidationErrors } from '@/core/utils/validation-
 
 import { CATALOG_PRICE_MESSAGES } from './catalog-prices';
 import { ContractActivationService } from './contract-activation.service';
-import { ContractDraftsService, METERED_ADVANCE_MESSAGE } from './contract-drafts.service';
+import { ContractDraftsService } from './contract-drafts.service';
 import { ContractsService } from './contracts.service';
 import { CreateContractDto, PricePreviewDto, type PriceSpecDto, UpdateContractDto } from './dtos/create-contract.dto';
 import { normalizePriceSpec, priceSpecFromRow, priceSummaryFromRow, samePriceSpec } from './price-rows';
@@ -247,7 +247,7 @@ describe('POST /contracts/price-preview (ContractDraftsService.pricePreview)', (
 });
 
 describe('ContractDraftsService · alta con modelo de precio', () => {
-	it('valida el precio contra el holding: métrica inexistente o archivada, metered + Anticipado (salvo seat), price_id de catálogo y tramos', async () => {
+	it('valida el precio contra el holding: métrica inexistente o archivada, price_id de catálogo y tramos; por consumo + Anticipado ya no se rechaza', async () => {
 		const { service } = build((sql) =>
 			sql.includes('FROM billable_metrics WHERE id = ANY') ? [{ id: METRIC, name: 'Rutas', status: 'archived' }] : undefined
 		);
@@ -258,7 +258,6 @@ describe('ContractDraftsService · alta con modelo de precio', () => {
 				{ field: 'items.0.price_id', message: CATALOG_PRICE_MESSAGES.both },
 				{ field: 'items.0.price_id', message: CATALOG_PRICE_MESSAGES.missing },
 				{ field: 'items.0.price.billable_metric_id', message: 'La métrica facturable está archivada' },
-				{ field: 'items.0.billing_method', message: METERED_ADVANCE_MESSAGE },
 			]
 		);
 
@@ -438,12 +437,13 @@ describe('ContractDraftsService · alta con modelo de precio', () => {
 				expect(load[0]).toContain(`owner = 'catalog'`);
 				expect(load[1]).toEqual([[CATALOG_A], 'h-1']);
 			}
-			// Medido del catálogo + Anticipado → misma regla que el inline (salvo seat).
+			// Medido del catálogo + Anticipado: el modo de cobro es libre (Domi 31-12, F30). La cuota sale al inicio de cada período.
 			const { service } = build(withCatalog([catalogRow()]));
+			const advance = await service.preview(baseDto({ items: [catalogItem({ billing_method: 'Anticipado' })] }), 'h-1');
 
-			expect(await errorsOf(service.preview(baseDto({ items: [catalogItem({ billing_method: 'Anticipado' })] }), 'h-1'))).toEqual([
-				{ field: 'items.0.billing_method', message: METERED_ADVANCE_MESSAGE },
-			]);
+			expect(advance.invoices.length).toBeGreaterThan(0);
+			expect(advance.invoices[0].lines[0]).toMatchObject({ quantity_source: 'pending' });
+			expect(advance.invoices[0].issue_date).toBe(advance.invoices[0].lines[0].billing_period_start);
 			expect(await errorsOf(service.preview(baseDto({ items: [catalogItem({ price: meteredPrice })] }), 'h-1'))).toEqual([
 				{ field: 'items.0.price_id', message: CATALOG_PRICE_MESSAGES.both },
 			]);
@@ -829,7 +829,7 @@ describe('ContractActivationService · ítems con modelo de precio', () => {
 		...overrides,
 	});
 
-	it('evaluate: el consumo ya registrado alimenta la cuota de su período; el resto queda pendiente; metered + Anticipado y precio archivado bloquean', () => {
+	it('evaluate: el consumo ya registrado alimenta la cuota de su período; el resto queda pendiente; el precio archivado bloquea y por consumo + Anticipado no', () => {
 		const plan = ContractActivationService.evaluate('c-1', contract, [item()]);
 
 		expect(plan.check.can_activate).toBe(true);
@@ -844,7 +844,7 @@ describe('ContractActivationService · ítems con modelo de precio', () => {
 
 		const blocked = ContractActivationService.evaluate('c-1', contract, [item({ billing_method: 'Anticipado', price_status: 'archived' })]);
 
-		expect(blocked.check.blockers.map((blocker) => blocker.code)).toEqual(['metered_advance', 'archived_price']);
+		expect(blocked.check.blockers.map((blocker) => blocker.code)).toEqual(['archived_price']);
 	});
 
 	it('persist escribe quantity_source y pricing_breakdown en cada línea, con su contract_item_id en el INSERT (sin patrón B)', async () => {
