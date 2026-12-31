@@ -74,8 +74,6 @@ export const CONTRACT_CANCELLED_STATUS = 'Cancelado';
 export const QUOTE_CONTRACT_CREATED_STAGE = 'Contrato creado';
 /** Prefijo cuando la compañía no tiene `contract_prefix`. */
 export const DEFAULT_CONTRACT_PREFIX = 'CTR';
-/** Pricing v2: un ítem por consumo se factura Vencido en etapa 1 (400 si viene Anticipado, salvo `seat`; spec §3.7). */
-export const METERED_ADVANCE_MESSAGE = 'Un ítem por consumo se factura Vencido: el consumo se conoce al cerrar el período';
 
 /** Familias de documento (compatibilidad): el formulario v2 elige del catálogo `tax_document_types`. */
 export const DOCUMENT_TYPE_OPTIONS: Array<{ value: ContractDocumentType; label: string }> = (
@@ -820,9 +818,6 @@ export class ContractDraftsService {
 						contract_currency: upperCode(item.currency) || dto.contract_currency,
 					})
 				);
-				if (catalog && isMetered(catalog.spec) && item.billing_method === 'Anticipado' && catalog.spec.model !== 'seat') {
-					errors.push({ field: `items.${index}.billing_method`, message: METERED_ADVANCE_MESSAGE });
-				}
 			}
 			if (item.price) {
 				validatePriceSpec(item.price).forEach((error) =>
@@ -835,9 +830,6 @@ export class ContractDraftsService {
 						errors.push({ field: `items.${index}.price.billable_metric_id`, message: 'La métrica facturable no existe en el holding' });
 					} else if (metric && metric.status !== 'active') {
 						errors.push({ field: `items.${index}.price.billable_metric_id`, message: 'La métrica facturable está archivada' });
-					}
-					if (item.billing_method === 'Anticipado' && item.price.model !== 'seat') {
-						errors.push({ field: `items.${index}.billing_method`, message: METERED_ADVANCE_MESSAGE });
 					}
 				}
 				if (!hasPricingModel(item) && item.price_entry_mode !== 'annual' && (item.unit_price === undefined || item.unit_price === null)) {

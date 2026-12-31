@@ -1077,7 +1077,7 @@ describe('item_add (M1 alta)', () => {
 			['tier', 50],
 		]);
 		expect(plan.preview.contract.after.mrr).toBe(1450);
-		// Tramos con hueco → 400 en el campo del precio; medido + Anticipado → 400 en billing_method; métrica ajena → 400.
+		// Tramos con hueco → 400 en el campo del precio; métrica ajena → 400. Medido + Anticipado se acepta (Domi 31-12, F30).
 		expect(
 			fields(() =>
 				planChange(
@@ -1103,14 +1103,14 @@ describe('item_add (M1 alta)', () => {
 		).toMatch(/^change\.items\.0\.price\./);
 		const metered = { model: 'standard', quantity_type: 'metered', unit_amount: 0.5, billable_metric_id: 'm-1' };
 
-		expect(
-			fields(() =>
-				planChange(
-					context({ billable_metrics: new Map([['m-1', 'active']]) }),
-					request({ type: 'item_add', items: [{ product_id: PRODUCT_NUEVO, quantity: 1, price: metered }] })
-				)
-			)
-		).toEqual(['change.items.0.billing_method']);
+		// Sin `billing_method` el ítem nuevo nace Anticipado: un producto por consumo ya no exige Vencido.
+		const advance = planChange(
+			context({ billable_metrics: new Map([['m-1', 'active']]) }),
+			request({ type: 'item_add', items: [{ product_id: PRODUCT_NUEVO, quantity: 1, price: metered }] }, { reason: 'ok' })
+		);
+
+		expect(advance.preview.can_apply).toBe(true);
+		expect(inserted(advance)[0]).toMatchObject({ billing_method: 'Anticipado' });
 		expect(
 			fields(() =>
 				planChange(
@@ -1196,12 +1196,12 @@ describe('item_add (M1 alta)', () => {
 		expect(message(withCatalog(catalog()), { price: { model: 'package', quantity_type: 'fixed', package_size: 10, package_amount: 5 } })).toEqual(
 			[`change.items.0.price_id: ${CATALOG_PRICE_MESSAGES.both}`]
 		);
-		// Medido del catálogo + Anticipado → misma regla que el inline.
+		// Medido del catálogo + Anticipado: se acepta igual que el inline (Domi 31-12, F30).
 		const metered = catalog({
 			spec: { ...catalog().spec, model: 'standard', quantity_type: 'metered', unit_amount: 0.5, tiers: null, billable_metric_id: 'm-1' },
 		});
 
-		expect(fields(() => planChange(withCatalog(metered), add({ billing_method: 'Anticipado' })))).toEqual(['change.items.0.billing_method']);
+		expect(inserted(planChange(withCatalog(metered), add({ billing_method: 'Anticipado' })))[0]).toMatchObject({ billing_method: 'Anticipado' });
 	});
 
 	it('400: producto ajeno, inicio antes de la fecha efectiva, sin fin heredable; bloqueos de cotización (S3-3, ya aplicada)', () => {

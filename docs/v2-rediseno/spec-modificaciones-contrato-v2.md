@@ -657,7 +657,7 @@ tope, `invoice_line_mode`; estándar fijo viaja con `unit_amount`). Estados: Act
   Avisos: `billing_method_to_arrears` (Anticipado → Vencido: el período que comienza en el corte se factura al cerrarlo; si el anterior está
   emitido, "no se repite"), `two_invoices_in_transition` (Vencido → Anticipado con el período anterior Por Emitir: el día del corte salen dos
   facturas), `price_model_from_next_period` en palabras de cobro. Errores: el mismo modo que ya tiene (`change.items.0.billing_method`),
-  Anticipado en un ítem por consumo salvo asiento (`METERED_ADVANCE_MESSAGE`); la métrica no se vuelve a validar. Front: intención
+  desde el 31-12 un ítem por consumo también puede pasar a Anticipado (se quitó `METERED_ADVANCE_MESSAGE`); la métrica no se vuelve a validar. Front: intención
   **"Cambió cuándo se factura (anticipado o vencido)"** (`ModoCobroForm`), misma sugerencia de fecha efectiva que el modelo de precio.
 - **Actualizar el precio (Domi 30-12, SimpliRoute CTR-2026-114 y CTR-2026-308; `docs/cambios/actualizar-el-precio-30-12.md`)**:
   `{ items: [{ item_id, price, price_update: true }] }` conserva el modelo, el tipo de cantidad y la métrica (si cambian:

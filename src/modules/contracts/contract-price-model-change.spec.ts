@@ -2,7 +2,6 @@ import { BadRequestException } from '@nestjs/common';
 
 import { planChange, PRICE_MODEL_CHANGE_CODES, type WriteOp } from './contract-changes';
 import { context, invoiceRow, itemRow, LICENCIA, request, soporteRow } from './contract-changes.test-fixtures';
-import { METERED_ADVANCE_MESSAGE } from './contract-drafts.service';
 
 import type { PriceSpec } from './pricing-engine';
 
@@ -102,13 +101,18 @@ describe('price_model_change (cambiar el modelo de precio de un ítem)', () => {
 		expect(plan.preview.blockers.map((blocker) => blocker.code)).toContain('issued_after_effective_date');
 	});
 
-	it('por consumo: métrica obligatoria y activa, y el ítem debe facturarse vencido (salvo asiento)', () => {
+	it('por consumo: métrica obligatoria y activa; el modo de cobro es libre (Anticipado o Vencido)', () => {
 		const metered: PriceSpec = { ...TIERS, quantity_type: 'metered', billable_metric_id: 'm-1' };
-		const errors = fieldErrors(() =>
-			planChange(context({ billable_metrics: new Map([['m-1', 'active']]) }), request(change(metered), { effective_date: '2026-11-01' }))
+		// Domi 31-12 (F30): pasar a consumo ya no exige Vencido. El ítem vigente es Anticipado y sigue Anticipado: cada período se emite
+		// en su inicio (o el día que tenga la factura), con la cantidad base hasta que se registre el consumo.
+		const advance = planChange(
+			context({ billable_metrics: new Map([['m-1', 'active']]) }),
+			request(change(metered), { effective_date: '2026-11-01' })
 		);
 
-		expect(errors).toEqual(expect.arrayContaining([{ field: 'change.items.0.billing_method', message: METERED_ADVANCE_MESSAGE }]));
+		expect(advance.preview.blockers).toEqual([]);
+		expect(ofKind(advance.ops, 'insert_item')[0].item).toMatchObject({ billing_method: 'Anticipado', start_date: '2026-11-01' });
+		expect(advance.event.metadata).toMatchObject({ price_model: { billing_method_before: 'Anticipado', billing_method_after: 'Anticipado' } });
 		// Caso Ninja (07-10): el ítem vigente es Anticipado y el cambio lo pasa a Vencido → el RENEWAL nace Vencido.
 		const toArrears = planChange(
 			context({ billable_metrics: new Map([['m-1', 'active']]) }),
@@ -335,11 +339,16 @@ describe('price_model_change (cambiar el modelo de precio de un ítem)', () => {
 					price_unit_amount: 100,
 				},
 			});
-			const errors = fieldErrors(() =>
-				planChange(context({ items: [metered, soporteRow()] }), request(method('Anticipado'), { effective_date: '2026-11-01' }))
+			// Un producto por consumo también puede pasar a Anticipado (Domi 31-12, F30): ya no se exige Vencido.
+			const toAdvance = planChange(
+				context({ items: [metered, soporteRow()], billable_metrics: new Map([['m-1', 'active']]) }),
+				request(method('Anticipado'), { effective_date: '2026-11-01' })
 			);
 
-			expect(errors).toEqual([{ field: 'change.items.0.billing_method', message: METERED_ADVANCE_MESSAGE }]);
+			expect(toAdvance.preview.blockers).toEqual([]);
+			expect(toAdvance.event.metadata).toMatchObject({
+				price_model: { billing_method_only: true, billing_method_before: 'Vencido', billing_method_after: 'Anticipado' },
+			});
 			// El mismo modelo que ya tiene, pero con otro modo de cobro, es un cambio de modo de cobro (no `price_model_unchanged`).
 			const fixed = itemRow({
 				price_id: 'price-1',

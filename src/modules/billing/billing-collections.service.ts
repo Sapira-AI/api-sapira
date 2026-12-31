@@ -83,7 +83,7 @@ export interface CollectionEmailPlan {
 /**
  * Correos de Facturación v2 (spec §4.5, §4.6, §5.2): proforma, correo de cobro (una o lote, uno por cliente), configuración de recordatorios y
  * el job diario `billing-reminders`. Envío por `EmailsService.send` (SendGrid) con `bcc` real (B-F18: el viejo leía `email_bcc`), HTML
- * escapado y remitente del holding (`email_from`) o el del sistema (nunca `onboarding@resend.dev`). Registro en `invoice_emails` (proforma)
+ * escapado y remitente del holding (`email_from` o el por defecto de Comunicaciones) o el del sistema (nunca `onboarding@resend.dev`). Registro en `invoice_emails` (proforma)
  * e `invoice_collection_logs` (cobro y recordatorios), en transacciones con `setApiWriter`.
  */
 @Injectable()
@@ -323,7 +323,7 @@ export class BillingCollectionsService {
 		// Mismos datos que la Proforma del 360 (`invoiceDetail`): receptor, contrato, período, líneas visibles y totales.
 		const detail = invoice.contract_id ? await this.contracts.invoiceDetail(invoice.contract_id, invoice.id, holdingId) : null;
 		const settings = await this.settings(holdingId);
-		const sender = this.sender(settings, invoice.company_name);
+		const sender = await this.sender(holdingId, settings, invoice.company_name);
 		const recipients = cleanEmails(dto.recipients);
 		const subject =
 			dto.subject ??
@@ -336,6 +336,7 @@ export class BillingCollectionsService {
 			html,
 			from: sender.from,
 			fromName: sender.name,
+			...(sender.reply_to ? { replyTo: sender.reply_to } : {}),
 			bcc: cleanEmails([settings.bcc]),
 			attachments: dto.pdf_base64
 				? [{ content: dto.pdf_base64.replace(/\s/g, ''), filename: dto.filename ?? `proforma-${invoice.invoice_number ?? invoice.id}.pdf` }]
@@ -390,6 +391,7 @@ export class BillingCollectionsService {
 					html: email.body_html,
 					from: plan.sender.from,
 					fromName: plan.sender.name,
+					...(plan.sender.reply_to ? { replyTo: plan.sender.reply_to } : {}),
 					bcc: email.bcc,
 				});
 			} catch (caught) {
@@ -451,7 +453,7 @@ export class BillingCollectionsService {
 		const byClient = new Map<string, InvoiceView[]>();
 
 		for (const row of eligible) byClient.set(row.client_id ?? 'none', [...(byClient.get(row.client_id ?? 'none') ?? []), row]);
-		const sender = this.sender(settings, eligible[0]?.company_name ?? null);
+		const sender = await this.sender(holdingId, settings, eligible[0]?.company_name ?? null);
 		const emails: CollectionEmailPlan[] = [];
 
 		for (const invoices of byClient.values()) {
@@ -548,7 +550,7 @@ export class BillingCollectionsService {
 			holdingId,
 			due.map((entry) => entry.row.client_id)
 		);
-		const sender = this.sender(settings, null);
+		const sender = await this.sender(holdingId, settings, null);
 
 		for (const { row, match } of due) {
 			const recipients = contacts.get(row.client_id ?? '') ?? [];
@@ -598,6 +600,7 @@ export class BillingCollectionsService {
 						html: email.body_html,
 						from: sender.from,
 						fromName: row.company_name ?? sender.name,
+						...(sender.reply_to ? { replyTo: sender.reply_to } : {}),
 						bcc: email.bcc,
 					});
 				} catch (caught) {
@@ -663,10 +666,20 @@ export class BillingCollectionsService {
 		return out;
 	}
 
-	private sender(settings: CollectionSettings, companyName: string | null) {
+	/**
+	 * Remitente de proforma, correo de cobro y recordatorios (F30, soporte 31-12), en este orden:
+	 * 1. `invoice_collection_settings.email_from`; responde a la casilla del remitente activo de Comunicaciones con ese mismo correo, si existe.
+	 * 2. Remitente por defecto del holding en Comunicaciones: activo, de un dominio activo y verificado; con su casilla de respuesta.
+	 * 3. Remitente del sistema (`SYSTEM_EMAIL_FROM`), sin casilla de respuesta y con el aviso `system_sender`.
+	 * Sin ninguno → bloqueo `no_sender`. El nombre visible no cambia: compañía, `SYSTEM_EMAIL_FROM_NAME` o "Sapira".
+	 */
+	private async sender(holdingId: string, settings: CollectionSettings, companyName: string | null) {
 		const warnings: Array<{ code: string; message: string }> = [];
-		const system = this.config.get<string>('SYSTEM_EMAIL_FROM') ?? null;
-		const from = settings.email_from ?? system;
+		const addresses = await this.senderAddresses(holdingId);
+		const configured = settings.email_from;
+		const fallback = configured ? null : (addresses.find((address) => address.usable) ?? null);
+		const system = configured || fallback ? null : (this.config.get<string>('SYSTEM_EMAIL_FROM') ?? null);
+		const from = configured ?? fallback?.from ?? system;
 
 		if (!from)
 			throw this.blocked([
@@ -676,13 +689,47 @@ export class BillingCollectionsService {
 					next_step: 'Configura el remitente en Recordatorios',
 				},
 			]);
-		if (!settings.email_from)
+		if (system)
 			warnings.push({
 				code: 'system_sender',
 				message: `Se envía desde el remitente del sistema (${from}); configura el del holding en Recordatorios`,
 			});
+		const replyTo = configured
+			? (addresses.find((address) => address.reply_to && address.from.toLowerCase() === configured.trim().toLowerCase())?.reply_to ?? null)
+			: (fallback?.reply_to ?? null);
 
-		return { from, name: companyName ?? this.config.get<string>('SYSTEM_EMAIL_FROM_NAME') ?? 'Sapira', warnings };
+		return { from, reply_to: replyTo, name: companyName ?? this.config.get<string>('SYSTEM_EMAIL_FROM_NAME') ?? 'Sapira', warnings };
+	}
+
+	/**
+	 * Remitentes activos del holding en Comunicaciones, el por defecto primero. `usable` = su dominio está activo y verificado
+	 * (`domain_status = 'verified'`, lo mismo que exige el correo de prueba). Si la consulta falla, el envío sigue sin ellos.
+	 */
+	private async senderAddresses(holdingId: string): Promise<Array<{ from: string; reply_to: string | null; usable: boolean }>> {
+		try {
+			const rows = (await this.dataSource.query(
+				`SELECT esa.from_email, esa.reply_to_email, hess.is_active AS domain_active, hess.domain_status
+				FROM email_sender_addresses esa
+				JOIN holding_email_sender_settings hess ON hess.id = esa.domain_config_id
+				WHERE hess.holding_id = $1 AND esa.is_active = true
+				ORDER BY hess.is_default DESC, esa.is_default DESC, esa.from_name, esa.from_email, esa.id`,
+				[holdingId]
+			)) as Row[];
+
+			return rows
+				.map((row) => ({
+					from: (text(row.from_email) ?? '').trim(),
+					reply_to: text(row.reply_to_email)?.trim() || null,
+					usable: row.domain_active === true && row.domain_status === 'verified',
+				}))
+				.filter((address) => address.from !== '');
+		} catch (error) {
+			this.logger.warn(
+				`Remitentes de Comunicaciones no disponibles (holding ${holdingId}): ${error instanceof Error ? error.message : String(error)}`
+			);
+
+			return [];
+		}
 	}
 
 	/** Log por factura y evento por contrato; `today` = fecha de negocio (America/Santiago), no `CURRENT_DATE` del servidor (UTC). */
