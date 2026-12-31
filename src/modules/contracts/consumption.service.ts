@@ -1303,7 +1303,7 @@ export class ConsumptionService {
 
 			return split.map((part, index) => {
 				const amounts = lineAmounts(
-					{ quantity: part.quantity, effective_unit_price: part.unit_price, subtotal: part.subtotal },
+					{ quantity: part.quantity, effective_unit_price: part.unit_price, subtotal: part.subtotal, breakdown: part.breakdown },
 					reference.tax_rate,
 					reference.fx,
 					taxes[index]

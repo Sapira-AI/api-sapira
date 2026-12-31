@@ -55,7 +55,7 @@ import { ContractsService } from './contracts.service';
 import { parseStoredTemplate } from './invoice-description';
 import { type ContractConversion, itemRate, multicurrencyHeader, upperCode } from './multicurrency';
 import { PRICE_COLUMNS, priceSpecFromRow } from './price-rows';
-import { DEFAULT_INVOICE_LINE_MODE, type PricedSubline } from './pricing-engine';
+import { DEFAULT_INVOICE_LINE_MODE, plainInvoiceLine, type PricedSubline } from './pricing-engine';
 import { loadScheduledChanges } from './scheduled-change-rows';
 import { DESCRIPTION_LIMITS_SQL, descriptionMaxCharsOfRow } from './tax-document-types';
 
@@ -591,6 +591,8 @@ export class ContractChangesService {
 			'set_item_price',
 			// `price_model_change`: los consumos pasan al RENEWAL ya insertado.
 			'move_consumption',
+			// "Actualizar el precio": la renovación ya creada se re-enlaza al tramo nuevo (ya insertado) y queda con su unitario base.
+			'set_renewal_base',
 			// §9.3.3: pausas después de los ítems (el devengo las lee al reconstruirse, después de todo).
 			'insert_pause',
 			'update_pause',
@@ -911,6 +913,29 @@ export class ContractChangesService {
 						]);
 					break;
 				}
+				case 'set_renewal_base': {
+					// "Actualizar el precio" (F23): unitario base del RENEWAL para `apply_renewal_price_split` y, con `renews_key`, el enlace de
+					// la renovación ya creada con el tramo nuevo (la cadena producto → tramo → renovación queda en una sola línea).
+					if (op.renews_key) {
+						const predecessor = resolveKey(op.renews_key);
+
+						await runner.query(`UPDATE contract_items SET renewed_by_item_id = $3 WHERE id = $1 AND holding_id = $2`, [
+							predecessor,
+							holdingId,
+							op.item_id,
+						]);
+						await runner.query(
+							`UPDATE contract_items SET renews_item_id = $3, renewal_base_unit_price = $4 WHERE id = $1 AND holding_id = $2`,
+							[op.item_id, holdingId, predecessor, op.renewal_base_unit_price]
+						);
+					} else
+						await runner.query(`UPDATE contract_items SET renewal_base_unit_price = $3 WHERE id = $1 AND holding_id = $2`, [
+							op.item_id,
+							holdingId,
+							op.renewal_base_unit_price,
+						]);
+					break;
+				}
 				case 'move_consumption':
 					// `price_model_change`: los consumos del ítem desde el corte pasan al RENEWAL (misma factura; el historial sigue con la entry).
 					await runner.query(
@@ -1043,6 +1068,17 @@ export class ContractChangesService {
 					const fx = multicurrency ? (lineOf(op.invoice_id, op.line_id)?.fx ?? null) : (byInvoice.get(op.invoice_id)?.fx ?? null);
 					const values = op.values;
 					const inInvoice = (value: number) => (fx === null ? null : round2(value * fx));
+					// Por unidad simple (F29): cantidad × unitario convertido, como lo calcula el ERP (el desglose nuevo o, si no cambia, el guardado).
+					const plain = plainInvoiceLine(
+						{
+							quantity: values.quantity,
+							unit_price: values.unit_price,
+							subtotal: values.subtotal,
+							tax_amount: values.tax_amount,
+							breakdown: values.pricing_breakdown ?? lineOf(op.invoice_id, op.line_id)?.pricing_breakdown ?? null,
+						},
+						fx
+					);
 
 					await runner.query(
 						`UPDATE invoice_items SET quantity = $3, unit_price_contract_currency = $4, unit_price_invoice_currency = $5, discount_pct = $6,
@@ -1061,14 +1097,14 @@ export class ContractChangesService {
 							op.invoice_id,
 							values.quantity,
 							values.unit_price,
-							fx === null ? null : round6(values.unit_price * fx),
+							plain ? plain.unit_price : fx === null ? null : round6(values.unit_price * fx),
 							values.discount_pct,
 							values.subtotal,
-							inInvoice(values.subtotal),
+							plain ? plain.subtotal : inInvoice(values.subtotal),
 							values.tax_amount,
-							inInvoice(values.tax_amount),
+							plain ? plain.tax_amount : inInvoice(values.tax_amount),
 							values.total,
-							inInvoice(values.total),
+							plain ? plain.total : inInvoice(values.total),
 							values.billing_period_end ?? null,
 							values.description_suffix ?? '',
 							holdingId,

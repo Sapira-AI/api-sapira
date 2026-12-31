@@ -532,6 +532,8 @@ export function revalueStates(
 			subtotal: state.subtotal_contract_currency,
 			tax_amount: state.tax_contract_currency,
 			period_start: state.billing_period_start,
+			quantity: state.quantity,
+			pricing_breakdown: state.pricing_breakdown,
 		})),
 		multicurrency,
 		{ invoice_currency: invoice.invoice_currency, tax_rate: taxRate, fallback_date: invoice.issue_date ?? '' }

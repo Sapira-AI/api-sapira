@@ -15,6 +15,7 @@ import { cleanPaymentTerms } from './contract-drafts.service';
 import { PER_INVOICE_FX_SOURCES } from './fx-rate-sources';
 import { CONSOLIDATION_EVENT_TYPES } from './invoice-consolidation-read';
 import { codedValidationException, MULTICURRENCY_CODES, pairKey, upperCode, valuateLinesByPair } from './multicurrency';
+import { plainInvoiceLine, plainQuantityOf } from './pricing-engine';
 
 /**
  * Facturas en el Contrato 360, etapas 1 y 2 (`docs/v2-rediseno/spec-facturas-en-contrato-360.md` §3.1–3.3): lógica pura, sin base.
@@ -214,6 +215,8 @@ export interface ContractInvoiceLineRow {
 	currency?: string | null;
 	/** Multimoneda: inicio del período de la línea. */
 	billing_period_start?: string | null;
+	/** Desglose del motor de precios (`invoice_items.pricing_breakdown`): con él se reconoce la línea Por unidad simple al valorizar (F29). */
+	pricing_breakdown?: unknown;
 }
 
 /** Mismo código que el scheduler (`invoice-scheduler.service.ts` `CREDIT_NOTE_SEND_PENDING`). */
@@ -928,20 +931,36 @@ const lineBefore = (line: ContractInvoiceLineRow): FxLineAmounts['before'] => ({
  * subtotal, como `netExactFx`: así el encabezado (Σ líneas, `headerFromLines`) es la conversión exacta del total.
  */
 export function fixedFxLines(lines: ContractInvoiceLineRow[], fx: number): FxLineAmounts[] {
-	const subtotals = lines.map((line) => round2(line.subtotal_contract_currency * fx));
-	const taxes = lines.map((line) => round2(line.tax_amount_contract_currency * fx));
+	// Por unidad simple (F29): cantidad × unitario convertido, como lo calcula el ERP. Ya tiene su neto: no recibe ni aporta residuo.
+	const plain = lines.map((line) =>
+		plainInvoiceLine(
+			{
+				quantity: line.quantity,
+				unit_price: line.unit_price_contract_currency,
+				subtotal: line.subtotal_contract_currency,
+				tax_amount: line.tax_amount_contract_currency,
+				breakdown: line.pricing_breakdown,
+			},
+			fx
+		)
+	);
+	const subtotals = lines.map((line, index) => plain[index]?.subtotal ?? round2(line.subtotal_contract_currency * fx));
+	const taxes = lines.map((line, index) => plain[index]?.tax_amount ?? round2(line.tax_amount_contract_currency * fx));
+	const converted = lines.map((_, index) => index).filter((index) => !plain[index]);
 
-	if (lines.length) {
-		let largest = 0;
+	if (converted.length) {
+		let largest = converted[0];
 
-		lines.forEach((line, index) => {
-			if (Math.abs(line.subtotal_contract_currency) > Math.abs(lines[largest].subtotal_contract_currency)) largest = index;
+		converted.forEach((index) => {
+			if (Math.abs(lines[index].subtotal_contract_currency) > Math.abs(lines[largest].subtotal_contract_currency)) largest = index;
 		});
 		const subtotalResidual = round2(
-			round2(lines.reduce((sum, line) => sum + line.subtotal_contract_currency, 0) * fx) - subtotals.reduce((sum, value) => sum + value, 0)
+			round2(converted.reduce((sum, index) => sum + lines[index].subtotal_contract_currency, 0) * fx) -
+				converted.reduce((sum, index) => sum + subtotals[index], 0)
 		);
 		const taxResidual = round2(
-			round2(lines.reduce((sum, line) => sum + line.tax_amount_contract_currency, 0) * fx) - taxes.reduce((sum, value) => sum + value, 0)
+			round2(converted.reduce((sum, index) => sum + lines[index].tax_amount_contract_currency, 0) * fx) -
+				converted.reduce((sum, index) => sum + taxes[index], 0)
 		);
 
 		subtotals[largest] = round2(subtotals[largest] + subtotalResidual);
@@ -952,7 +971,7 @@ export function fixedFxLines(lines: ContractInvoiceLineRow[], fx: number): FxLin
 		id: line.id,
 		before: lineBefore(line),
 		after: {
-			unit_price_invoice_currency: round6(line.unit_price_contract_currency * fx),
+			unit_price_invoice_currency: plain[index]?.unit_price ?? round6(line.unit_price_contract_currency * fx),
 			subtotal_invoice_currency: subtotals[index],
 			tax_amount_invoice_currency: taxes[index],
 			total_invoice_currency: round2(subtotals[index] + taxes[index]),
@@ -1068,6 +1087,11 @@ function planFxByPair(
 		subtotal: line.subtotal_contract_currency,
 		tax_amount: line.tax_amount_contract_currency,
 		period_start: line.billing_period_start ?? invoice.period_start ?? '',
+		plain_quantity: plainQuantityOf({
+			quantity: line.quantity,
+			unit_price: line.unit_price_contract_currency,
+			breakdown: line.pricing_breakdown,
+		}),
 	}));
 	const pairs = [...new Set(pairLines.map((line) => line.currency).filter((currency) => currency !== invoiceCurrency))];
 
