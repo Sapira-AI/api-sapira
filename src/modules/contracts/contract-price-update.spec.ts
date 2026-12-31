@@ -541,3 +541,135 @@ describe('Actualizar el precio de un producto por tramos', () => {
 		expect(plan.event).toMatchObject({ type: 'UPSELL', subtype: 'price_update', amount_delta: 60 });
 	});
 });
+
+describe('Actualizar el precio de un producto por consumo con cobro Anticipado (SimpliRoute CTR-2026-106)', () => {
+	// Soporte 31-12 (F30): 33 productos por consumo vigentes en 27 contratos se cargaron Anticipado antes de que existiera la regla
+	// "por consumo se factura Vencido", y "Actualizar el precio" los rechazaba aunque el modo de cobro no cambia. Domi (31-12): el modo
+	// de cobro de un producto por consumo es libre. CTR-2026-106: 1 × 1,10 por unidad, Anticipado, renovado para 2027; octubre emitido,
+	// noviembre y diciembre por emitir (diciembre con su fecha movida al 28-12 y el consumo del mes ya registrado: 7,77).
+	const ITEM = '4b1f0f3e-5d0a-4a57-9a55-0f2f4f1c1061';
+	const NEXT = '4b1f0f3e-5d0a-4a57-9a55-0f2f4f1c1062';
+	const product = (overrides: Record<string, unknown>) =>
+		itemRow({
+			product_name: 'PATHFINDER+',
+			item_type: 'Variable',
+			unit_of_measure: 'Vehículo',
+			quantity: 1,
+			unit_price: 1.1,
+			annual_unit_price: 13.2,
+			monthly_price: 1.1,
+			billing_period_price: 1.1,
+			price: 13.2,
+			final_price: 13.2,
+			term_months: 12,
+			billing_method: 'Anticipado',
+			currency: 'CLF',
+			auto_renew: true,
+			...overrides,
+		} as never);
+	const ctr106 = (overrides: Partial<ChangeContext> = {}): ChangeContext =>
+		context({
+			contract: contractRow({
+				contract_number: 'CTR-2026-106',
+				contract_currency: 'CLF',
+				invoice_currency: 'CLF',
+				billing_anchor_day: null,
+				contract_end_date: '2027-12-31',
+				company: { ...contractRow().company, tax_rate: '0' },
+			}),
+			items: [
+				product({
+					id: ITEM,
+					categoria: 'NEW',
+					start_date: '2026-01-01',
+					end_date: '2026-12-31',
+					booking_date: '2026-01-01',
+					renewed_by_item_id: NEXT,
+					price_id: 'price-110',
+					raw: rawPrice('price-110', 1.1),
+				}),
+				product({
+					id: NEXT,
+					categoria: 'RENEWAL',
+					start_date: '2027-01-01',
+					end_date: '2027-12-31',
+					booking_date: '2026-12-01',
+					renews_item_id: ITEM,
+					price_id: 'price-110b',
+					raw: rawPrice('price-110b', 1.1),
+				}),
+			],
+			invoices: inCurrency('CLF', [
+				invoiceOf('2026-10', ITEM, { quantity: 10, unit_price: 1.1, subtotal: 11, quantity_source: 'consumption' } as never, {
+					status: 'Emitida',
+					invoice_number: 'F-1061',
+					issue_date: '2026-10-29',
+				}),
+				invoiceOf('2026-11', ITEM, { quantity: 10, unit_price: 1.1, subtotal: 11, quantity_source: 'consumption' } as never, {
+					issue_date: '2026-11-27',
+				}),
+				invoiceOf('2026-12', ITEM, { quantity: 7.77, unit_price: 1.1, subtotal: 8.55, quantity_source: 'consumption' } as never, {
+					issue_date: '2026-12-28',
+				}),
+				invoiceOf('2027-01', NEXT, { quantity: 1, unit_price: 1.1, subtotal: 1.1 }, { issue_date: '2027-01-01' }),
+			]),
+			consumption: [
+				{
+					contract_item_id: ITEM,
+					period_start: '2026-11-01',
+					quantity: 10,
+					amount_override: null,
+					unit_price: null,
+					apply_item_discount: true,
+				},
+				{
+					contract_item_id: ITEM,
+					period_start: '2026-12-01',
+					quantity: 7.77,
+					amount_override: null,
+					unit_price: null,
+					apply_item_discount: true,
+				},
+			],
+			billable_metrics: new Map([[METRIC, 'active']]),
+			...overrides,
+		} as never);
+
+	it('ya no se rechaza: el precio nuevo rige en diciembre, sigue Anticipado y la línea se rehace en la misma factura con su consumo', () => {
+		const plan = planChange(ctr106(), update(ITEM, perUnit(1.2), '2026-12-01'));
+
+		expect(blockers(plan)).toEqual([]);
+		expect(ops(plan, 'insert_item').map((op) => [op.item.start_date, op.item.end_date, op.item.billing_method])).toEqual([
+			['2026-12-01', '2026-12-31', 'Anticipado'],
+		]);
+		// La factura de diciembre conserva su fecha (28-12): la línea nueva entra en esa misma factura.
+		expect(destinations(plan)).toEqual({ '2026-12': 'inv-2026-12' });
+		expect(generatedLines(plan).map((line) => [line.quantity, line.unit_price, line.subtotal, line.quantity_source])).toEqual([
+			[7.77, 1.2, 9.32, 'consumption'],
+		]);
+		expect(codes(plan)).toContain('renewal_kept');
+		expect(plan.event).toMatchObject({ subtype: 'price_update', title: 'Actualización de precio' });
+		expect(plan.event.metadata).toMatchObject({ price_model: { billing_method_before: 'Anticipado', billing_method_after: 'Anticipado' } });
+	});
+
+	it('desde el inicio de la renovación (enero de 2027) se reescribe en su lugar y sigue Anticipado', () => {
+		const plan = planChange(ctr106(), update(NEXT, perUnit(1.2), '2027-01-01'));
+
+		expect(blockers(plan)).toEqual([]);
+		expect(ops(plan, 'insert_item')).toEqual([]);
+		expect(ops(plan, 'update_item').map((op) => op.item_id)).toContain(NEXT);
+		// Enero se rehace en su misma factura; el resto de 2027 (sin factura en el caso) se genera al inicio de cada período.
+		expect(destinations(plan)['2027-01']).toBe('inv-2027-01');
+		expect(
+			ops(plan, 'create_invoices')
+				.flatMap((op) => op.invoices)
+				.every((invoice: { issue_date: string; billing_period_start: string }) => invoice.issue_date === invoice.billing_period_start)
+		).toBe(true);
+	});
+
+	it('cambiar el modo de cobro sigue sin ser parte de actualizar el precio', () => {
+		expect(errorsOf(() => planChange(ctr106(), update(ITEM, perUnit(1.2), '2026-12-01', { billing_method: 'Vencido' })))).toEqual([
+			{ field: 'change.items.0.billing_method', message: 'Actualizar el precio no cambia el modo de cobro: usa "Cambió cuándo se factura"' },
+		]);
+	});
+});

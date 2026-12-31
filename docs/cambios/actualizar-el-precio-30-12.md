@@ -113,3 +113,35 @@ facturas (`billing-engine.ts`: `fixedFxAmounts`, `valuateMulticurrencyLines`), m
 ### Tests
 
 `plain-unit-line-amounts.spec.ts` (14, con el caso CTR-2026-106) y `pricing-engine.spec.ts`.
+
+## 3 · El modo de cobro de un producto por consumo es libre (31-12, F30)
+
+### Qué pasaba
+
+Soporte (31-12) validó "Actualizar el precio" en producción y encontró que rechazaba los productos por consumo con cobro Anticipado
+("Un ítem por consumo se factura Vencido"), aunque esa opción no cambia el modo de cobro. En SimpliRoute son 33 productos vigentes en 27
+contratos (todos por unidad, 23 ya renovados), cargados antes de que existiera la regla; por ejemplo CTR-2026-106, 92 y 223.
+
+### Decisión (Domi, 31-12)
+
+No se exige Vencido en ningún camino: un producto por consumo puede facturarse anticipado, por ejemplo el día 30 del mismo período. Se
+deja flexible, sin bloqueos.
+
+### Qué cambió
+
+-   API: se quitó la validación de `contract-changes.ts` (producto nuevo con precio inline o de catálogo, `planPriceModelChange` y
+    `planPriceModelCorrection`), de `contract-drafts.service.ts` (alta y edición del borrador), de `quotes.service.ts` (cotización) y el
+    bloqueo `metered_advance` de `contract-activation.service.ts`. Se eliminó la constante `METERED_ADVANCE_MESSAGE`.
+-   El motor no cambia: ya trataba los dos modos por igual. Anticipado emite al inicio del período con la cantidad base
+    (`quantity_source = pending`, aviso "Consumo por informar") y la línea se recalcula al registrar el consumo; si la factura ya se
+    emitió, registrar el consumo ofrece las dos salidas de siempre (complementaria o anular y reemitir).
+-   Front: se quitaron las validaciones espejo (`contratos-schemas.ts`, `cotizaciones-schemas.ts`). `PrecioItemEditor` **propone**
+    Vencido solo al pasar de cantidad fija a consumo (`suggestsArrearsBilling`, antes `requiresArrearsBilling`) y ya no vuelve a forzarlo
+    al editar el precio. Textos de "Cambió cuándo se factura", del alta y del catálogo de precios actualizados.
+
+### Tests
+
+`contract-price-update.spec.ts` (caso CTR-2026-106: corte en diciembre, desde el inicio de la renovación y modo de cobro),
+`contract-price-model-change.spec.ts`, `contract-pricing.spec.ts`; en el front `PrecioItemEditor.test.tsx`, `pricing.test.ts`,
+`contrato-form.test.ts` y los tests de los esquemas de contratos, cambios y cotizaciones.
+

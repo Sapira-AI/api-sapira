@@ -14,7 +14,7 @@ import { derivedStatusLateral } from '@/modules/contracts/contract-status';
 import { NEXT_ITEM_END_LATERAL } from '@/modules/contracts/contracts.service';
 import type { CreateContractDto } from '@/modules/contracts/dtos/create-contract.dto';
 import { PRICE_COLUMNS, priceSpecFromRow, priceSummaryFromRow, samePriceSpec } from '@/modules/contracts/price-rows';
-import { DEFAULT_INVOICE_LINE_MODE, isMetered, priceLine, type PriceSpec, validatePriceSpec } from '@/modules/contracts/pricing-engine';
+import { DEFAULT_INVOICE_LINE_MODE, priceLine, type PriceSpec, validatePriceSpec } from '@/modules/contracts/pricing-engine';
 
 import { type ContractTarget, contractTargetsOf } from './quote-contract-targets';
 import { type DiffValue, headerChanges, itemChanges, type QuoteItemSnapshot } from './quote-edit-diff';
@@ -724,12 +724,6 @@ export class QuotesService {
 					errors.push({ field: field('price.billable_metric_id'), message: 'La métrica facturable no existe en el holding' });
 				else if (metricId && metricMap.get(metricId)?.status !== 'active')
 					errors.push({ field: field('price.billable_metric_id'), message: 'La métrica facturable está archivada' });
-				if (isMetered(item.price) && item.billing_method === 'Anticipado' && item.price.model !== 'seat') {
-					errors.push({
-						field: field('billing_method'),
-						message: 'Un ítem por consumo se factura Vencido: el consumo se conoce al cerrar el período',
-					});
-				}
 			}
 		});
 		if (errors.length) throw validationException(errors);

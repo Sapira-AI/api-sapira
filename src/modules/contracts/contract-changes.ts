@@ -51,7 +51,7 @@ import {
 import { type CatalogPrice, catalogPriceErrors } from './catalog-prices';
 import { priceStandardLine, UNIFIED_INVOICE_TYPE } from './consumption';
 import { creditNotePendingEmission, ISSUED_STATUSES, PENDING_STATUS } from './contract-360';
-import { cleanPaymentTerms, ContractDraftsService, isWholeContractRate, METERED_ADVANCE_MESSAGE } from './contract-drafts.service';
+import { cleanPaymentTerms, ContractDraftsService, isWholeContractRate } from './contract-drafts.service';
 import {
 	type AdjustmentKind,
 	buildItemGroups,
@@ -4840,10 +4840,6 @@ export function planItemAdd(ctx: ChangeContext, req: ContractChangeRequestDto): 
 			for (const error of catalogErrors) p.error(error.field, error.message, error.code);
 			if (catalogErrors.length) continue;
 			priceSpec = normalizePriceSpec(catalog!.spec);
-			if (isMetered(priceSpec) && billingMethod === 'Anticipado' && priceSpec.model !== 'seat') {
-				p.error(`${field}.billing_method`, METERED_ADVANCE_MESSAGE);
-				continue;
-			}
 		} else if (priceDto) {
 			for (const error of validatePriceSpec(priceDto as PriceSpec)) {
 				p.error(`${field}.price.${error.field}`, error.message);
@@ -4858,10 +4854,6 @@ export function planItemAdd(ctx: ChangeContext, req: ContractChangeRequestDto): 
 					priceInvalid = true;
 				} else if (status && status !== 'active') {
 					p.error(`${field}.price.billable_metric_id`, 'La métrica facturable está archivada');
-					priceInvalid = true;
-				}
-				if (billingMethod === 'Anticipado' && priceDto.model !== 'seat') {
-					p.error(`${field}.billing_method`, METERED_ADVANCE_MESSAGE);
 					priceInvalid = true;
 				}
 			}
@@ -6524,7 +6516,6 @@ export function planPriceModelChange(ctx: ChangeContext, req: ContractChangeRequ
 			if (!methodOnly && !metricId) p.error(`${field}.price.billable_metric_id`, 'Elige la métrica que se mide');
 			else if (!methodOnly && !status) p.error(`${field}.price.billable_metric_id`, 'La métrica facturable no existe en el holding');
 			else if (!methodOnly && status !== 'active') p.error(`${field}.price.billable_metric_id`, 'La métrica facturable está archivada');
-			if (billingMethod === 'Anticipado' && spec.model !== 'seat') p.error(`${field}.billing_method`, METERED_ADVANCE_MESSAGE);
 		}
 		if (item.is_recurring === false || !item.start_date)
 			p.error(`${field}.item_id`, `"${item.product_name}" no es recurrente o no tiene inicio: su precio se corrige como dato del ítem`);
@@ -8903,7 +8894,6 @@ function planPriceModelCorrection(ctx: ChangeContext, req: ContractChangeRequest
 			if (!metricId) p.error(`${field}.price.billable_metric_id`, 'Elige la métrica que se mide');
 			else if (!status) p.error(`${field}.price.billable_metric_id`, 'La métrica facturable no existe en el holding');
 			else if (status !== 'active') p.error(`${field}.price.billable_metric_id`, 'La métrica facturable está archivada');
-			if (billingMethod === 'Anticipado' && spec.model !== 'seat') p.error(`${field}.billing_method`, METERED_ADVANCE_MESSAGE);
 		}
 		if (item.is_recurring === false || !item.start_date || !item.end_date)
 			p.error(`${field}.item_id`, `"${item.product_name}" no es recurrente o no tiene inicio y fin: no lleva modelo de precio`);

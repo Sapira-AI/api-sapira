@@ -163,11 +163,12 @@ describe('corregir el modelo de precio mal cargado (Bolivia 13-11)', () => {
 		});
 	});
 
-	it('pasar a consumo exige cobro vencido: un ítem anticipado pide el modo de cobro y con Vencido pasa', () => {
+	it('pasar a consumo no exige cobro vencido: un ítem anticipado sigue anticipado, o pasa a Vencido si se pide', () => {
 		const advance = bolivia();
 
 		advance.items = advance.items.map((item) => ({ ...item, billing_method: 'Anticipado' }));
-		expect(() => planChange(advance, correction())).toThrow();
+		// Domi 31-12 (F30): el modo de cobro de un producto por consumo es libre.
+		expect(planChange(advance, correction()).preview.blockers).toEqual([]);
 		const plan = planChange(advance, correction({ billing_method: 'Vencido' }));
 
 		expect(plan.preview.blockers).toEqual([]);

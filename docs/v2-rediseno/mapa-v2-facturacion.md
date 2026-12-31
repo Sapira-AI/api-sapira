@@ -135,8 +135,12 @@ amount_contract`; `unconverted` cuenta solo valorizadas sin conversión; `system
 - **Permiso** (Q6, códigos verificados en prod el 01-10): `BillingPermissionGuard` (después de `HoldingScopeGuard`) exige `VIEW_FACTURACION`
   en todo el controlador y `EDIT_FACTURACION` en cada POST/PUT (pagos y su vista previa, anular, proforma, cobranza, configuración de
   recordatorios y el fan-out `to-issue/*`); super admin pasa siempre. El código se busca en `role_permissions` del rol del usuario.
-- **Correo**: `EmailsService.send` (SendGrid) ahora acepta varios `to`, `bcc` (sin repetir los de `to`) y adjuntos. Remitente:
-  `invoice_collection_settings.email_from` o `SYSTEM_EMAIL_FROM` (aviso `system_sender`). Plantillas con variables del catálogo
+- **Correo**: `EmailsService.send` (SendGrid) ahora acepta varios `to`, `bcc` (sin repetir los de `to`) y adjuntos. Remitente
+  de proforma, cobro y recordatorios, en orden (F30, 31-12): 1) `invoice_collection_settings.email_from` (Reply-To = `reply_to_email` del
+  remitente activo de Comunicaciones con ese mismo correo, si existe); 2) remitente por defecto del holding en Comunicaciones
+  (`email_sender_addresses` activo, de un dominio activo con `domain_status = 'verified'`; por defecto primero), con su `reply_to_email`;
+  3) `SYSTEM_EMAIL_FROM`, sin Reply-To y con aviso `system_sender` (solo en este caso); sin ninguno, bloqueo `no_sender`. El nombre visible
+  no cambia (compañía, `SYSTEM_EMAIL_FROM_NAME` o "Sapira"). Plantillas con variables del catálogo
   (`invoice_number, client_name, amount_due, due_date, issue_date, company_name, days_overdue, currency, contract_number`), todo escapado.
   Destinatarios: `client_contacts` del cliente (prefiere tipo facturación/cobranza; respeta `contact_preferences.allow_billing_emails`).
 - **Proforma**: el cuerpo usa los datos de `ContractsService.invoiceDetail` (los mismos de la Proforma del 360); el PDF lo dibuja el front

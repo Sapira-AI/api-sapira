@@ -1,6 +1,6 @@
 jest.mock('uuid', () => ({ v4: () => 'test-uuid' }));
 
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, Logger } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 
 import { BudgetsService } from '@/modules/budgets/budgets.service';
@@ -8,7 +8,7 @@ import type { ContractsService } from '@/modules/contracts/contracts.service';
 import type { EmailsService } from '@/modules/emails/emails.service';
 
 import { BillingCollectionsService, DEFAULT_COLLECTION_SETTINGS, goalBudgetLines } from './billing-collections.service';
-import { BillingReadService } from './billing-read.service';
+import { BillingReadService, mapInvoiceRow } from './billing-read.service';
 
 import type { ConfigService } from '@nestjs/config';
 
@@ -44,7 +44,14 @@ const row = (id: string, overrides: Record<string, unknown> = {}) => ({
 });
 
 function build(
-	options: { settings?: Record<string, unknown> | null; rows?: Array<Record<string, unknown>>; contacts?: Array<Record<string, unknown>> } = {}
+	options: {
+		settings?: Record<string, unknown> | null;
+		rows?: Array<Record<string, unknown>>;
+		contacts?: Array<Record<string, unknown>>;
+		/** Filas de `email_sender_addresses` + dominio (Comunicaciones), ya en el orden de la consulta; un `Error` = la consulta falla. */
+		senders?: Array<Record<string, unknown>> | Error;
+		env?: Record<string, string>;
+	} = {}
 ) {
 	const settings =
 		options.settings === undefined
@@ -54,6 +61,8 @@ function build(
 		if (sql.includes('SELECT id, contract_id, invoice_number FROM invoices')) {
 			return (options.rows ?? []).map((entry) => ({ id: entry.id, contract_id: entry.contract_id, invoice_number: entry.invoice_number }));
 		}
+		if (sql.includes('pg_try_advisory_xact_lock')) return [{ locked: true }];
+		if (sql.includes('INSERT INTO invoice_emails')) return [{ id: 'email-1' }];
 
 		return [];
 	});
@@ -69,6 +78,11 @@ function build(
 		if (sql.includes('FROM invoice_collection_settings')) return settings ? [settings] : [];
 		if (sql.includes('FROM users WHERE auth_id')) return [{ id: 'user-1' }];
 		if (sql.includes('FROM client_contacts')) return options.contacts ?? [];
+		if (sql.includes('FROM email_sender_addresses')) {
+			if (options.senders instanceof Error) throw options.senders;
+
+			return options.senders ?? [];
+		}
 
 		return [];
 	});
@@ -77,9 +91,10 @@ function build(
 	const rowsByIds = jest.spyOn(read, 'rowsByIds').mockResolvedValue((options.rows ?? []) as never);
 	const invoices = jest.spyOn(read, 'invoices');
 	const send = jest.fn().mockResolvedValue(undefined);
-	const config = { get: jest.fn(() => undefined) } as unknown as ConfigService;
+	const config = { get: jest.fn((key: string) => options.env?.[key]) } as unknown as ConfigService;
 	const budgets = new BudgetsService(dataSource);
-	const service = new BillingCollectionsService(dataSource, read, { send } as unknown as EmailsService, {} as ContractsService, config, budgets);
+	const contracts = { invoiceDetail: jest.fn().mockResolvedValue(null) } as unknown as ContractsService;
+	const service = new BillingCollectionsService(dataSource, read, { send } as unknown as EmailsService, contracts, config, budgets);
 
 	return { service, send, query, runnerQuery, rowsByIds, invoices, budgets, read };
 }
@@ -230,6 +245,136 @@ describe('BillingCollectionsService', () => {
 				email_body_template: 'Hola {{nombre}}',
 			})
 		).rejects.toBeInstanceOf(BadRequestException);
+	});
+});
+
+describe('remitente de proforma, correo de cobro y recordatorio (F30, soporte 31-12)', () => {
+	const ID = 'aa000000-0000-4000-8000-000000000001';
+	const SYSTEM = { SYSTEM_EMAIL_FROM: 'notificaciones@sapira.ai', SYSTEM_EMAIL_FROM_NAME: 'Sapira' };
+	const sender = (overrides: Record<string, unknown> = {}) => ({
+		from_email: 'facturacion@acme.cl',
+		reply_to_email: 'tesoreria@acme.cl',
+		domain_active: true,
+		domain_status: 'verified',
+		...overrides,
+	});
+
+	/** Envía los tres correos de una factura vencida ayer y devuelve lo que recibió `emails.send` (proforma, cobro, recordatorio) y los avisos. */
+	async function enviarLosTres(options: {
+		emailFrom?: string | null;
+		senders?: Array<Record<string, unknown>> | Error;
+		env?: Record<string, string>;
+	}) {
+		const built = build({
+			rows: [row(ID)],
+			contacts: [{ client_id: CLIENT, email: 'pagos@cliente.cl', contact_type: 'Facturación' }],
+			settings: { ...DEFAULT_COLLECTION_SETTINGS, dunning_enabled: true, email_from: options.emailFrom ?? null },
+			senders: options.senders,
+			env: options.env,
+		});
+
+		built.invoices.mockResolvedValue({ data: [mapInvoiceRow(row(ID))], pages: 1 } as never);
+		const proforma = await built.service.proforma(HOLDING, ID, { recipients: ['pagos@cliente.cl'] }, 'auth-1', NOW);
+		const cobro = await built.service.sendCollection(HOLDING, { invoice_ids: [ID], recipients_mode: 'entity_contacts' }, 'auth-1', NOW);
+
+		await expect(built.service.runReminders(HOLDING, NOW)).resolves.toEqual({ sent: 1, skipped: 0, failed: 0 });
+		expect(built.send).toHaveBeenCalledTimes(3);
+
+		return {
+			correos: built.send.mock.calls.map(([correo]) => correo as Record<string, unknown>),
+			avisos: [...proforma.warnings, ...cobro.warnings].map((aviso) => aviso.code),
+		};
+	}
+
+	it('sin `email_from` y con remitente por defecto en Comunicaciones: los tres salen de ese remitente con su casilla de respuesta, sin aviso `system_sender`', async () => {
+		const { correos, avisos } = await enviarLosTres({ senders: [sender()], env: SYSTEM });
+
+		for (const correo of correos) {
+			// El nombre visible sigue siendo el de la compañía, no el `from_name` de Comunicaciones.
+			expect(correo).toMatchObject({ from: 'facturacion@acme.cl', replyTo: 'tesoreria@acme.cl', fromName: 'Sapira SpA' });
+		}
+		expect(avisos).toEqual([]);
+	});
+
+	it('`email_from` igual a un remitente activo de Comunicaciones (sin distinguir mayúsculas ni espacios): se responde a la casilla de ese remitente', async () => {
+		const { correos, avisos } = await enviarLosTres({
+			emailFrom: 'Cobranza@Acme.CL',
+			senders: [sender(), sender({ from_email: ' cobranza@acme.cl ', reply_to_email: ' cobros@acme.cl ' })],
+			env: SYSTEM,
+		});
+
+		for (const correo of correos) expect(correo).toMatchObject({ from: 'Cobranza@Acme.CL', replyTo: 'cobros@acme.cl' });
+		expect(avisos).toEqual([]);
+	});
+
+	it('`email_from` sin remitente equivalente en Comunicaciones: sale sin `replyTo` (no toma la casilla de otro remitente)', async () => {
+		const { correos, avisos } = await enviarLosTres({ emailFrom: 'cobranza@acme.cl', senders: [sender()], env: SYSTEM });
+
+		for (const correo of correos) {
+			expect(correo).toMatchObject({ from: 'cobranza@acme.cl' });
+			expect(correo).not.toHaveProperty('replyTo');
+		}
+		expect(avisos).toEqual([]);
+	});
+
+	it('sin `email_from` ni remitente en Comunicaciones: remitente del sistema, sin `replyTo` y con aviso `system_sender`', async () => {
+		const { correos, avisos } = await enviarLosTres({ env: SYSTEM });
+
+		for (const correo of correos) {
+			expect(correo).toMatchObject({ from: 'notificaciones@sapira.ai' });
+			expect(correo).not.toHaveProperty('replyTo');
+		}
+		// La proforma y el correo de cobro devuelven el aviso; el recordatorio (job) no devuelve avisos.
+		expect(avisos).toEqual(['system_sender', 'system_sender']);
+	});
+
+	it('remitente de un dominio sin verificar o inactivo se ignora: se usa el siguiente verificado y, si no hay, el del sistema', async () => {
+		const pendiente = sender({ from_email: 'pendiente@acme.cl', domain_status: 'pending' });
+		const apagado = sender({ from_email: 'apagado@acme.cl', domain_active: false });
+		const conVerificado = await enviarLosTres({ senders: [pendiente, apagado, sender({ reply_to_email: null })], env: SYSTEM });
+
+		for (const correo of conVerificado.correos) {
+			expect(correo).toMatchObject({ from: 'facturacion@acme.cl' });
+			expect(correo).not.toHaveProperty('replyTo');
+		}
+		expect(conVerificado.avisos).toEqual([]);
+		const sinVerificado = await enviarLosTres({ senders: [pendiente, apagado], env: SYSTEM });
+
+		for (const correo of sinVerificado.correos) {
+			expect(correo).toMatchObject({ from: 'notificaciones@sapira.ai' });
+			expect(correo).not.toHaveProperty('replyTo');
+		}
+		expect(sinVerificado.avisos).toEqual(['system_sender', 'system_sender']);
+	});
+
+	it('si la consulta de Comunicaciones falla, el envío no se rompe: deja un warning en el log y sigue con el remitente del sistema', async () => {
+		const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+
+		try {
+			const { correos, avisos } = await enviarLosTres({ senders: new Error('relation does not exist'), env: SYSTEM });
+
+			for (const correo of correos) expect(correo).toMatchObject({ from: 'notificaciones@sapira.ai' });
+			expect(avisos).toEqual(['system_sender', 'system_sender']);
+			expect(warn).toHaveBeenCalledWith(expect.stringContaining('Remitentes de Comunicaciones no disponibles'));
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
+	it('sin `email_from`, sin Comunicaciones y sin remitente del sistema: bloqueo `no_sender` y no se envía nada', async () => {
+		const { service, send } = build({
+			rows: [row(ID)],
+			contacts: [{ client_id: CLIENT, email: 'pagos@cliente.cl', contact_type: 'Facturación' }],
+			settings: { ...DEFAULT_COLLECTION_SETTINGS, email_from: null },
+			senders: [sender({ domain_status: 'pending' })],
+		});
+
+		await expect(service.sendCollection(HOLDING, { invoice_ids: [ID], recipients_mode: 'entity_contacts' }, 'auth-1', NOW)).rejects.toMatchObject(
+			{
+				response: { code: 'blocked', blockers: [expect.objectContaining({ code: 'no_sender' })] },
+			}
+		);
+		expect(send).not.toHaveBeenCalled();
 	});
 });
 
