@@ -444,6 +444,7 @@ Reemplaza los chips técnicos de §5 por un paso 1 **"¿Qué pasó con el contra
 | Intención (texto en la UI) | Pregunta guía | Tipo API |
 |---|---|---|
 | Cambió el precio o la cantidad de un producto | ¿Qué producto? ¿Valores nuevos? | `item_change` |
+| Actualizar el precio (mismo modelo, valores nuevos) (Domi 30-12) | ¿Qué producto con modelo de precio? ¿Desde qué período sin facturar? ¿Valores nuevos? | `price_model_change` con `price_update` (9.3.11) |
 | Cambiar el modelo de precio (Domi 05-10) | ¿Qué producto? ¿Modelo nuevo (tramos, volumen, paquete, asiento o por consumo)? | `price_model_change` (9.3.11) |
 | Cambió cuándo se factura (anticipado o vencido) (Stanhome 10-11) | ¿Qué producto? ¿Anticipado o vencido? ¿Desde cuándo? | `price_model_change` solo con `billing_method` (9.3.11) |
 | Cambió cada cuánto se factura o el plazo | ¿Frecuencia / plazo nuevo? ¿Desde cuándo? | `item_change` con `billing_frequency`/`term_months` (9.3.7) |
@@ -658,6 +659,18 @@ tope, `invoice_line_mode`; estándar fijo viaja con `unit_amount`). Estados: Act
   facturas), `price_model_from_next_period` en palabras de cobro. Errores: el mismo modo que ya tiene (`change.items.0.billing_method`),
   Anticipado en un ítem por consumo salvo asiento (`METERED_ADVANCE_MESSAGE`); la métrica no se vuelve a validar. Front: intención
   **"Cambió cuándo se factura (anticipado o vencido)"** (`ModoCobroForm`), misma sugerencia de fecha efectiva que el modelo de precio.
+- **Actualizar el precio (Domi 30-12, SimpliRoute CTR-2026-114 y CTR-2026-308; `docs/cambios/actualizar-el-precio-30-12.md`)**:
+  `{ items: [{ item_id, price, price_update: true }] }` conserva el modelo, el tipo de cantidad y la métrica (si cambian:
+  `price_update_changes_model`; otro modo de cobro se rechaza) y solo cambia los valores. Con fecha efectiva posterior al inicio del ítem
+  va por el corte de siempre; con la fecha del inicio se reescribe en su lugar (`planPriceModelCorrection`, mismos bloqueos). **Admite un
+  ítem ya renovado** si la renovación parte el día siguiente a su fin: el tramo nuevo queda entre los dos y la operación
+  `set_renewal_base { item_id, renews_key?, renewal_base_unit_price }` re-enlaza la renovación (`renews_item_id` / `renewed_by_item_id`) y
+  le fija el unitario base contra el valor nuevo, para que el alza se cuente una vez (aviso `renewal_kept`; las facturas de la renovación
+  no cambian). En su lugar, una RENEWAL sin unitario base lo recibe con el mensual anterior: el delta queda como UPSELL / DOWNSELL en su
+  primer mes; un ítem NEW entra con el valor actualizado (`ITEM_CORRECTED`). Por Emitir: una cantidad editada a mano en un producto por
+  consumo se conserva con el precio nuevo y sigue marcada manual (`manual_quantity_kept`); un consumo con unitario o monto propio se
+  conserva (`consumption_own_price_kept`). Evento subtipo `price_update`, título "Actualización de precio". Front: intención **"Actualizar
+  el precio (mismo modelo, valores nuevos)"** (`ActualizarPrecioForm`: precio de hoy, selector de período y `PrecioItemEditor lockModel`).
 
 ### 9.4 Migración del bloque (una, `1790710000000-ContractModificationsBlock2`; entity a mano, commit antes de aplicar, `schema:status` + `schema:log` en QA)
 

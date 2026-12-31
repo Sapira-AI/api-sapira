@@ -1151,7 +1151,7 @@ export class ContractInvoicesService {
 		const rows = (await db.query(
 			`SELECT ii.id, ii.quantity, ii.unit_price_contract_currency, ii.subtotal_contract_currency, ii.tax_amount_contract_currency, ii.total_contract_currency,
 				ii.unit_price_invoice_currency, ii.subtotal_invoice_currency, ii.tax_amount_invoice_currency, ii.total_invoice_currency, ii.created_at,
-				ii.contract_currency, ii.billing_period_start::text AS billing_period_start
+				ii.contract_currency, ii.billing_period_start::text AS billing_period_start, ii.pricing_breakdown
 			FROM invoice_items ii WHERE ii.invoice_id = $1 AND ii.holding_id = $2
 			ORDER BY ii.subtotal_contract_currency DESC NULLS LAST, ii.created_at, ii.id`,
 			[invoiceId, holdingId]
@@ -1172,6 +1172,7 @@ export class ContractInvoicesService {
 			// Multimoneda: moneda de origen de la línea (la del ítem) y su período, para valorizar por par.
 			...(toText(row.contract_currency) ? { currency: toText(row.contract_currency) } : {}),
 			...(toText(row.billing_period_start) ? { billing_period_start: toText(row.billing_period_start) } : {}),
+			...(Array.isArray(row.pricing_breakdown) ? { pricing_breakdown: row.pricing_breakdown } : {}),
 		}));
 	}
 

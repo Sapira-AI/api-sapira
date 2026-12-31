@@ -111,7 +111,8 @@ export async function revalueMulticurrencyInvoices(
 	);
 	const lines = ((await db.query(
 		`SELECT ii.id, ii.invoice_id, ii.contract_item_id, ii.contract_currency, ii.fx_contract_to_invoice, ii.fx_rate_source,
-			ii.unit_price_contract_currency, ii.subtotal_contract_currency, ii.tax_amount_contract_currency, ii.billing_period_start::text AS billing_period_start
+			ii.unit_price_contract_currency, ii.subtotal_contract_currency, ii.tax_amount_contract_currency, ii.billing_period_start::text AS billing_period_start,
+			ii.quantity, ii.pricing_breakdown
 		FROM invoice_items ii WHERE ii.invoice_id = ANY($1::uuid[]) AND ii.holding_id = $2 ORDER BY ii.invoice_id, ii.created_at, ii.id`,
 		[invoices.map((row) => row.id), holdingId]
 	)) ?? []) as Row[];
@@ -133,6 +134,8 @@ export async function revalueMulticurrencyInvoices(
 				subtotal: toNumber(row.subtotal_contract_currency),
 				tax_amount: toNumber(row.tax_amount_contract_currency),
 				period_start: toText(row.billing_period_start),
+				quantity: toNumber(row.quantity),
+				pricing_breakdown: row.pricing_breakdown,
 			})),
 			context,
 			{

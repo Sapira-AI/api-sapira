@@ -4,6 +4,7 @@ import {
 	distributeTax,
 	isMetered,
 	isStandardFixed,
+	plainUnitOf,
 	priceLine,
 	priceModelName,
 	type PriceSpec,
@@ -459,8 +460,8 @@ describe('precio unitario del período en el modelo estándar (Ransa, Domi 13-11
 		// 352 × 20,1412 = 7.089,7024 → 7.089,70: dividir daría 20,141193.
 		expect(priceLine(standard, 352, 0, { unit_price: 20.1412 }).effective_unit_price).toBe(20.1412);
 		expect(priceLine(standard, 100, 10, { unit_price: 20 }).effective_unit_price).toBe(18);
-		// Sin unitario del período el motor no cambia: subtotal ÷ cantidad.
-		expect(priceLine({ ...standard, unit_amount: 20.1412 }, 352, 0).effective_unit_price).toBe(20.141193);
+		// Sin unitario del período rige el del precio, igual (F29): antes salía subtotal ÷ cantidad, 20,141193.
+		expect(priceLine({ ...standard, unit_amount: 20.1412 }, 352, 0).effective_unit_price).toBe(20.1412);
 	});
 
 	it('el descuento del ítem, el mínimo y el tope siguen aplicando sobre el unitario informado', () => {
@@ -499,5 +500,70 @@ describe('helpers', () => {
 		expect(priceModelName('volume', 'metered')).toBe('por volumen');
 		expect(priceModelName('package', 'metered')).toBe('por paquete');
 		expect(priceModelName('seat', 'metered')).toBe('por asiento');
+	});
+});
+
+/**
+ * Unitario de la línea Por unidad simple (F29, soporte 28-12). Casos reales de SimpliRoute en UF: la línea guardaba el unitario que resulta
+ * de dividir el subtotal redondeado por la cantidad y el ERP, que multiplica cantidad × unitario, cobraba distinto que el precio pactado.
+ */
+describe('unitario de la línea Por unidad simple (CTR-2026-106, CTR-2026-114 y CTR-2026-92)', () => {
+	const perUnit = (unit: number) => ({ model: 'standard' as const, quantity_type: 'metered' as const, unit_amount: unit });
+
+	it('la línea muestra el unitario del precio; el subtotal no cambia', () => {
+		// CTR-2026-106: 7,77 × 1,1 = 8,547 → 8,55 (antes unitario 1,100386).
+		expect(priceLine(perUnit(1.1), 7.77, 0)).toMatchObject({ subtotal: 8.55, effective_unit_price: 1.1 });
+		// CTR-2026-114: 71,41 × 0,77 = 54,9857 → 54,99 (antes 0,77006) y 61,64 × 0,77 = 47,4628 → 47,46 (antes 0,769955).
+		expect(priceLine(perUnit(0.77), 71.41, 0)).toMatchObject({ subtotal: 54.99, effective_unit_price: 0.77 });
+		expect(priceLine(perUnit(0.77), 61.64, 0)).toMatchObject({ subtotal: 47.46, effective_unit_price: 0.77 });
+		// CTR-2026-92: 35 × 0,605 = 21,175 → 21,18 (antes 0,605143).
+		expect(priceLine(perUnit(0.605), 35, 0)).toMatchObject({ subtotal: 21.18, effective_unit_price: 0.605 });
+		// Ecuador en USD: 103 × 19,9139 = 2.051,1317 → 2.051,13 (antes 19,913883).
+		expect(priceLine(perUnit(19.9139), 103, 0)).toMatchObject({ subtotal: 2051.13, effective_unit_price: 19.9139 });
+	});
+
+	it('con gratis, descuento, mínimo o tope no hay un unitario único: sigue subtotal ÷ cantidad', () => {
+		expect(priceLine({ ...perUnit(1.1), free_units: 2 }, 7.77, 0).effective_unit_price).toBe(0.817246);
+		expect(priceLine(perUnit(1.1), 7.77, 10).effective_unit_price).toBe(0.989704);
+		expect(priceLine({ ...perUnit(1.1), minimum_amount: 20 }, 7.77, 0).effective_unit_price).toBe(2.574003);
+		expect(priceLine({ ...perUnit(1.1), cap_amount: 5 }, 7.77, 0).effective_unit_price).toBe(0.643501);
+		// El mínimo que no alcanza a aplicar no agrega sublínea: la línea sigue siendo cantidad × unitario.
+		expect(priceLine({ ...perUnit(1.1), minimum_amount: 5 }, 7.77, 0).effective_unit_price).toBe(1.1);
+	});
+
+	it('plainUnitOf: solo una sublínea de cargo con unitario, sin cargo fijo y con monto = cantidad × unitario', () => {
+		expect(plainUnitOf(priceLine(perUnit(1.1), 7.77, 0).breakdown)).toBe(1.1);
+		// El consumo informado con su propio unitario (CTR-2026-103: 613 × 0,343 contra precio 0,35) se respeta.
+		expect(plainUnitOf(priceLine(perUnit(0.35), 613, 0, { unit_price: 0.343 }).breakdown)).toBe(0.343);
+		// Monto informado directo (603 vehículos = 210,00 UF): no hay unitario que respetar.
+		expect(plainUnitOf(priceLine(perUnit(0.35), 603, 0, { amount_override: 210 }).breakdown)).toBeNull();
+		expect(plainUnitOf(priceLine(perUnit(1.1), 7.77, 10).breakdown)).toBeNull();
+		expect(plainUnitOf(priceLine({ ...perUnit(1.1), minimum_amount: 20 }, 7.77, 0).breakdown)).toBeNull();
+		// Línea prorrateada (monto ≠ cantidad × unitario), tramos y datos sin desglose.
+		expect(plainUnitOf([{ kind: 'tier', quantity: 7.77, unit_amount: 1.1, amount: 4.27, label: 'Por unidad' }])).toBeNull();
+		expect(plainUnitOf([{ kind: 'tier', tier_index: 0, quantity: 10, unit_amount: 3, amount: 30, label: 'Tramo 1' }])).toBeNull();
+		expect(plainUnitOf(null)).toBeNull();
+		expect(plainUnitOf([])).toBeNull();
+	});
+
+	it('una fila por tramo: la fila que es cantidad × unitario muestra el unitario del tramo; con cargo fijo, monto ÷ cantidad', () => {
+		const plainRows = splitInvoiceLines(priceLine({ ...perUnit(1.1), invoice_line_mode: 'per_tier' }, 7.77, 0));
+
+		expect(plainRows.map((row) => [row.quantity, row.unit_price, row.subtotal])).toEqual([[7.77, 1.1, 8.55]]);
+		const tiers = {
+			model: 'graduated' as const,
+			quantity_type: 'metered' as const,
+			tiers: [
+				{ from: 1, to: 10, per_unit_amount: 0.605 },
+				{ from: 11, to: null, per_unit_amount: 0.5, flat_amount: 2 },
+			],
+		};
+		const rows = splitInvoiceLines(priceLine(tiers, 35, 0));
+
+		// Tramo 1: 10 × 0,605 = 6,05. Tramo 2: 25 × 0,5 + 2 de cargo fijo = 14,5 → 0,58 por unidad con el fijo.
+		expect(rows.map((row) => [row.quantity, row.unit_price, row.subtotal])).toEqual([
+			[10, 0.605, 6.05],
+			[25, 0.58, 14.5],
+		]);
 	});
 });
